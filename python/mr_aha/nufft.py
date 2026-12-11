@@ -308,14 +308,24 @@ class aha_nufft_plan:  # noqa: N801  (same name as the MATLAB class)
         type2_opts: Same for the type-2 (forward) plan.
         **nufft_opts: Extra cufinufft options forwarded to both plans, e.g.
             ``gpu_method=2`` or ``upsampfac=1.25`` (default 2). ``modeord``
-            is always 0 (centered modes).
+            is always 0 (centered modes) and ``gpu_device_id`` is always the
+            plan's device (see below).
+
+    Device (CUDA): the plan is bound to CuPy's current device at construction
+    (:attr:`device`), e.g. the one selected with ``cupy.cuda.Device(k)``.
+    cufinufft does not follow the current device, and its own default is
+    device 0, so the plan passes its device to cufinufft explicitly; a
+    ``gpu_device_id`` given by the caller is overridden. ``traj`` and the
+    arrays passed to :meth:`apply` must live on that device, and
+    :meth:`apply` must be called with it current.
 
     On the Metal backend the constructor delegates everything to
     :class:`_MlxNufft` (``type1_opts``, ``type2_opts`` and ``nufft_opts``
     are then ignored) and the arrays are NumPy instead of CuPy.
 
     Raises:
-        ValueError: If ``traj`` does not match the configuration.
+        ValueError: If ``traj`` does not match the configuration or lives on
+            another device.
         ImportError: If CuPy/cufinufft (CUDA) or MLX/mlx-nufft (Metal) is
             missing.
     """
@@ -327,6 +337,7 @@ class aha_nufft_plan:  # noqa: N801  (same name as the MATLAB class)
         self._cfg = cfg
         # _impl is the Metal delegate; None means the CuPy/cufinufft path.
         self._impl = None
+        self._device = None
         # --- Backend dispatch. ---
         if backend() != "cuda":
             # Metal: MLX + mlx-nufft; the cufinufft options do not apply.
@@ -334,6 +345,9 @@ class aha_nufft_plan:  # noqa: N801  (same name as the MATLAB class)
             return
         # --- CUDA path: lazy imports, then geometry from the config. ---
         cupy, cufinufft = _modules()
+        # Bind the plan to the current device; cufinufft is told it below.
+        self._device = cupy.cuda.runtime.getDevice()
+        _check_device(self._device, traj=traj)
         self._tt = int(cfg.traj_type)
         self._L = int(cfg.L)
         n = [int(cfg.n_dim[i]) for i in range(3)]
@@ -372,16 +386,17 @@ class aha_nufft_plan:  # noqa: N801  (same name as the MATLAB class)
                for d in reversed(range(ndim_traj))]
 
         # --- Plan options. Precedence (lowest to highest): upsampfac=2
-        #     default, **nufft_opts, type{1,2}_opts; modeord is forced to 0
-        #     last, whatever the caller passed. ---
+        #     default, **nufft_opts, type{1,2}_opts; modeord (0) and
+        #     gpu_device_id (the plan's device) are forced last, whatever the
+        #     caller passed. ---
         tol = float(cfg.eps if eps is None else eps)
         # Centered (CMCL) mode order, like the library; upsampfac pinned to 2 so
         # that the MATLAB and Python references run the same transform.
         opts = dict(upsampfac=2.0)
         opts.update(nufft_opts)
-        opts["modeord"] = 0
-        o2 = dict(opts, **(type2_opts or {}), modeord=0)
-        o1 = dict(opts, **(type1_opts or {}), modeord=0)
+        forced = dict(modeord=0, gpu_device_id=self._device)
+        o2 = {**opts, **(type2_opts or {}), **forced}
+        o1 = {**opts, **(type1_opts or {}), **forced}
         # --- Plans: type-2 forward (sign -1) and type-1 adjoint (sign +1),
         #     each batched over ntr vectors; setpts sorts the points once
         #     here so apply() pays no planning cost. ---
@@ -402,6 +417,11 @@ class aha_nufft_plan:  # noqa: N801  (same name as the MATLAB class)
             nz = self._Nz
             ph = 2.0 * math.pi * (nz // 2) * cupy.arange(nz) / nz
             self._zmod = cupy.exp(1j * ph).astype(cupy.complex64)[:, None, None]
+
+    @property
+    def device(self) -> Optional[int]:
+        """CUDA ordinal the plan is bound to (``None`` on Metal)."""
+        return self._device
 
     @property
     def config(self) -> MRConfig:
@@ -490,14 +510,25 @@ class aha_nufft_plan:  # noqa: N801  (same name as the MATLAB class)
             img)`` (a view of ``out`` when ``out`` is contiguous).
 
         Raises:
-            ValueError: If an array has the wrong size.
+            ValueError: If an array has the wrong size or lives on another
+                device than the plan.
+            RuntimeError: If another device is current.
         """
         # --- Metal delegate. ---
         if self._impl is not None:
             return self._impl.apply(x, SEs, phi2, out=out)
+        # --- The plans and the temporaries live on the plan's device. ---
+        cupy, _ = _modules()
+        cur = cupy.cuda.runtime.getDevice()
+        if cur != self._device:
+            raise RuntimeError(
+                f"this aha_nufft_plan was created on CUDA device {self._device}, "
+                f"but device {cur} is current; call apply inside "
+                f"cupy.cuda.Device({self._device})"
+            )
+        _check_device(self._device, x=x, SEs=SEs, phi2=phi2, out=out)
         # --- Normalize the inputs to explicit shapes (views, no copies);
         #     the coil count is inferred from SEs.size. ---
-        cupy, _ = _modules()
         L = self._L
         img = self._img_shape
         x = x.reshape((L,) + img)
@@ -575,6 +606,19 @@ class aha_nufft_plan:  # noqa: N801  (same name as the MATLAB class)
     def __exit__(self, *exc) -> None:
         """Context-manager exit: release the plans; exceptions propagate."""
         self.close()
+
+
+def _check_device(device: int, **arrays) -> None:
+    """Raise ValueError if a CuPy array (``None`` is skipped) is not on
+    ``device``: cufinufft and CuPy kernels would read it through the wrong
+    context."""
+    for name, a in arrays.items():
+        dev = getattr(a, "device", None)
+        if dev is not None and dev.id != device:
+            raise ValueError(
+                f"{name} is on CUDA device {dev.id}, but the plan runs on "
+                f"device {device}"
+            )
 
 
 def aha_nufft(cfg: MRConfig, x, SEs, phi2, traj, out=None, **nufft_opts):

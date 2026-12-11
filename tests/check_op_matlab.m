@@ -72,6 +72,12 @@ function check_op_matlab(varargin)
 %     nufft        G GPUs against the single-GPU NUFFT operator (<= 1e-6).
 %     device change after gpuDevice(k) with another k, apply raises
 %                  ':deviceChanged'; back on the primary, ':deviceReset'.
+%     cufinufft    (needs cufinufft's MATLAB interface) on a gpuDevice
+%                  other than CUDA device 0, AHA_NUFFT_PLAN allocates only
+%                  on that GPU (nvidia-smi), AHA_CUFINUFFT matches the
+%                  library's NUFFT operator (<= 1e-5), and the plan raises
+%                  'MR_AHA:nufft:deviceChanged' / ':deviceReset' like
+%                  MR_AHA does.
 %     leaks        as above, on every GPU of the largest set.
 %
 %   NAME-VALUE PAIRS
@@ -832,8 +838,76 @@ function nfail = check_multi(opt, n_gpu)
         nfail = nfail + report('back on the primary: apply errors (deviceReset)', ...
             strcmp(id2, 'MR_AHA:mr_aha:deviceReset'), id2);
     end
+    % ---- cufinufft reference on a GPU other than CUDA device 0 -----------
+    if n_gpu > 1 && exist('cufinufft_plan', 'file') == 2
+        nfail = nfail + nufft_plan_device_check(opt.primary, n_gpu);
+    end
     % (onCleanup in CHECK_OP_MATLAB restores the original values at exit.)
     setenv('MR_AHA_MGPU_MIN_WORK', '');
+end
+
+function nfail = nufft_plan_device_check(primary, n_gpu)
+%NUFFT_PLAN_DEVICE_CHECK  AHA_NUFFT_PLAN on a gpuDevice other than CUDA
+%   device 0 (cufinufft's own default) must run there and only there.
+%   Leaves the primary selected.
+    nfail = 0;
+    % gpuDevice(1) is CUDA device 0: use the primary unless it is that one.
+    k = primary;
+    if k == 1, k = 2; end
+    gpuDevice(k);
+    g = make_problem('2D', [64 64], 4, 4);
+    % Find nvidia-smi's key of the selected GPU empirically (its numbering
+    % need not match gpuDevice's): the GPU whose memory grows when a 256 MiB
+    % gpuArray is allocated.
+    m0 = process_gpu_memory();
+    if isempty(m0)
+        fprintf('cufinufft device check: nvidia-smi unavailable, allocation check SKIPPED\n');
+    end
+    probe = zeros(64, 1024, 1024, 'single', 'gpuArray'); wait(gpuDevice);
+    m1 = process_gpu_memory();
+    clear probe
+    % Planning allocates and sorts on cufinufft's device; nothing may grow
+    % anywhere else.
+    plan = aha_nufft_plan(g.traj, g.cfg); wait(gpuDevice);
+    m2 = process_gpu_memory();
+    if ~isempty(m0)
+        here = grown(m0, m1);
+        elsewhere = setdiff(grown(m1, m2), here);
+        nfail = nfail + report(sprintf('aha_nufft_plan on gpuDevice(%d) allocates only there', k), ...
+            isscalar(here) && isempty(elsewhere), ...
+            sprintf('(selected GPU = nvidia-smi %s, grew elsewhere: [%s])', ...
+                    strjoin(here, ' '), strjoin(elsewhere, ' ')));
+    end
+    nfail = nfail + report('plan.device is the current gpuDevice', plan.device == k, ...
+                           sprintf('(%d)', plan.device));
+    % Same result as the library's NUFFT operator on this GPU.
+    y = AhA_cufinufft(g.x, g.SEs, g.phi2, g.traj, g.cfg, plan);
+    op = mr_aha.create_op(g.SEs, g.phi2, g.traj, g.cfg, 'method', 'nufft');
+    e = rel(y, op * g.x);
+    delete(op);
+    nfail = nfail + report(sprintf('AhA_cufinufft on gpuDevice(%d) vs create_op nufft', k), ...
+                           e <= 1e-5, sprintf('%.2e', e));
+    % Another device selected: refuse. Back on k (which reset it): refuse.
+    xh = gather(g.x); sh = gather(g.SEs); ph = gather(g.phi2);
+    other = setdiff(1:n_gpu, k);
+    gpuDevice(other(1));
+    id1 = error_id(@() plan.apply(xh, sh, ph));
+    gpuDevice(k);
+    id2 = error_id(@() plan.apply(xh, sh, ph));
+    delete(plan);
+    nfail = nfail + report('aha_nufft_plan after gpuDevice(other) (deviceChanged)', ...
+        strcmp(id1, 'MR_AHA:nufft:deviceChanged'), id1);
+    nfail = nfail + report('aha_nufft_plan back on its device (deviceReset)', ...
+        strcmp(id2, 'MR_AHA:nufft:deviceReset'), id2);
+    gpuDevice(primary);
+end
+
+function keys = grown(a, b)
+%GROWN  nvidia-smi keys whose memory increased from map a to map b.
+    keys = {};
+    for key = b.keys()
+        if b(key{1}) > get_or0(a, key{1}), keys{end+1} = key{1}; end %#ok<AGROW>
+    end
 end
 
 % ----------------------------------------------------------------------
