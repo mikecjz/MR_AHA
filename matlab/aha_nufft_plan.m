@@ -56,6 +56,17 @@ classdef aha_nufft_plan < handle
 %     Any other name is a cufinufft option (e.g. 'gpu_method', 'upsampfac',
 %     'gpu_maxbatchsize') forwarded to both plans. 'upsampfac' defaults to 2
 %     and 'modeord' is always 0 (centered modes, the library convention).
+%     'gpu_device_id' is always MATLAB's current gpuDevice (see DEVICE).
+%
+%   DEVICE
+%     The plan is bound to MATLAB's current gpuDevice at construction (its
+%     index is the read-only property DEVICE). cufinufft does not follow the
+%     current CUDA device, and its own default is device 0, so the plan
+%     passes the current device to cufinufft explicitly; a 'gpu_device_id'
+%     given by the caller is overridden. APPLY raises
+%     'MR_AHA:nufft:deviceChanged' when another gpuDevice is selected, and
+%     'MR_AHA:nufft:deviceReset' after reset(gpuDevice) or after the plan's
+%     device was deselected and selected again. Build a new plan then.
 %
 %   APPLY INPUTS
 %     x       complex single gpuArray, [Nx, Ny, L] ('2D') or [Nx, Ny, Nz, L].
@@ -97,6 +108,7 @@ classdef aha_nufft_plan < handle
         img_dim     % image grid, [Nx Ny] or [Nx Ny Nz]
         Ntrajs      % number of readouts
         Nkx         % samples per readout
+        device      % gpuDevice index (1-based) the plan is bound to (CUDA)
     end
 
     % Backend state. On CUDA, t1/t2 are cufinufft_plan objects whose points
@@ -107,6 +119,7 @@ classdef aha_nufft_plan < handle
         t1          % type-1 cufinufft plan
         t2          % type-2 cufinufft plan
         zmod        % stack: z modulation that centers the z FFT
+        sentinel    % gpuArray on the plan's device; cleared by a reset
         py          % Metal: the Python mr_aha.aha_nufft_plan
     end
 
@@ -126,6 +139,15 @@ classdef aha_nufft_plan < handle
                 return
             end
 
+            % CUDA: bind the plan to MATLAB's current gpuDevice. cufinufft
+            % ignores the current CUDA device (it switches to
+            % opts.gpu_device_id, default 0), so its ordinal (Index - 1, also
+            % under CUDA_VISIBLE_DEVICES) is passed explicitly below.
+            % The sentinel lets APPLY detect a reset of that device.
+            dev = gpuDevice();
+            obj.device   = dev.Index;
+            obj.sentinel = gpuArray(true);
+
             % CUDA: the reference relies on cufinufft's own MATLAB interface,
             % which is an optional build product (not part of the MR_AHA MEX
             % files), so check for it with an actionable message.
@@ -140,7 +162,8 @@ classdef aha_nufft_plan < handle
             % (modeord 0, matching the library's centered arrays) and
             % upsampfac 2. 'type1_opts' / 'type2_opts' apply to one plan only;
             % every other name-value pair goes to both. MR_MERGE re-imposes
-            % floatprec and modeord, so callers cannot override them.
+            % floatprec, modeord and gpu_device_id, so callers cannot
+            % override them.
             opts = struct('floatprec', 'single', 'modeord', 0, 'upsampfac', 2.0);
             o1 = struct();
             o2 = struct();
@@ -151,8 +174,8 @@ classdef aha_nufft_plan < handle
                     otherwise,         opts.(varargin{i}) = varargin{i+1};
                 end
             end
-            opts1 = mr_merge(opts, o1);
-            opts2 = mr_merge(opts, o2);
+            opts1 = mr_merge(opts, o1, obj.device - 1);
+            opts2 = mr_merge(opts, o2, obj.device - 1);
 
             % cufinufft_plan.setpts takes single gpuArrays.
             if ~isa(traj, 'gpuArray'), traj = gpuArray(traj); end
@@ -234,6 +257,22 @@ classdef aha_nufft_plan < handle
                                                   mr_to_numpy(cs(phi2), 3 + stack)));
                 AhAx = reshape(AhAx, size(x));
                 return
+            end
+
+            % The cufinufft plans live on the plan's device: refuse to run
+            % them with another device selected, or after that device was
+            % reset (their memory is gone).
+            dev = gpuDevice();
+            if dev.Index ~= obj.device
+                error('MR_AHA:nufft:deviceChanged', ...
+                      ['this aha_nufft_plan was created on gpuDevice(%d), but the ' ...
+                       'current device is gpuDevice(%d). Build a new plan on the ' ...
+                       'current device.'], obj.device, dev.Index);
+            end
+            if ~existsOnGPU(obj.sentinel)
+                error('MR_AHA:nufft:deviceReset', ...
+                      ['gpuDevice(%d) has been reset or deselected since this ' ...
+                       'aha_nufft_plan was created. Build a new plan.'], obj.device);
             end
 
             % Local copies of the geometry for readability.
@@ -326,12 +365,15 @@ classdef aha_nufft_plan < handle
     end
 end
 
-function o = mr_merge(o, extra)
-%MR_MERGE  Overlay the fields of struct extra onto struct o.
+function o = mr_merge(o, extra, device_id)
+%MR_MERGE  Overlay the fields of struct extra onto struct o, then impose the
+%   options the plan depends on: single precision, centered modes and the
+%   CUDA ordinal device_id of the plan's device.
     f = fieldnames(extra);
     for i = 1:numel(f)
         o.(f{i}) = extra.(f{i});
     end
-    o.floatprec = 'single';
-    o.modeord   = 0;
+    o.floatprec     = 'single';
+    o.modeord       = 0;
+    o.gpu_device_id = device_id;
 end
