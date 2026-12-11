@@ -28,6 +28,11 @@ copies on every GPU, NUFFT on G GPUs against one GPU, leaks, and a forced
 allocation failure on another GPU, which must raise an error naming it and
 leak nothing. The problems are small, so the size threshold below which an
 operator stays on the primary GPU is disabled (``MR_AHA_MGPU_MIN_WORK=0``).
+Also, on a device other than CUDA device 0 (cufinufft's own default), the
+reference :class:`mr_aha.aha_nufft_plan` must allocate only on that device
+(``nvidia-smi``), report it as ``plan.device``, match the library's NUFFT
+operator to ``TOL_REF``, and refuse to run with another device current or on
+arrays from another device.
 
 **References and tolerances.** Nothing here compares against a stored file;
 every reference is computed on the fly from the same random inputs:
@@ -119,6 +124,24 @@ def free_bytes(devices) -> list:
         with cp.cuda.Device(d):
             cp.cuda.runtime.deviceSynchronize()
             out.append(cp.cuda.runtime.memGetInfo()[0])
+    return out
+
+
+def process_gpu_mib() -> dict:
+    """MiB used by this process on each GPU, keyed by nvidia-smi's PCI bus
+    id; empty when nvidia-smi is unavailable."""
+    import subprocess  # noqa: PLC0415
+    try:
+        rows = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,gpu_bus_id,used_memory",
+             "--format=csv,noheader,nounits"], text=True).strip().splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        return {}
+    out = {}
+    for row in rows:
+        f = [v.strip() for v in row.split(",")]
+        if len(f) >= 3 and f[0] == str(os.getpid()):
+            out[f[1]] = float(f[2])
     return out
 
 
@@ -584,6 +607,57 @@ def multi_gpu(rep: Report, rng, devices: list, quick: bool) -> None:
     os.environ.pop("MR_AHA_MGPU_MIN_WORK", None)
 
 
+def nufft_plan_device(rep: Report, rng, devices: list) -> None:
+    """aha_nufft_plan on a device other than CUDA device 0 (see the module
+    docstring). Leaves devices[0] current."""
+    import cupy as cp  # noqa: PLC0415
+    k = next((d for d in devices if d != 0), None)
+    if k is None:
+        print("aha_nufft_plan device check skipped (no device other than 0)")
+        return
+    other = next(d for d in devices if d != k)
+    print(f"[aha_nufft_plan on device {k}]", flush=True)
+    with cp.cuda.Device(k):
+        kw, x, S, phi2, traj = synthetic("2d", rng)
+        cfg = make_cfg(kw)
+        # nvidia-smi's bus id of device k, found empirically: the GPU whose
+        # memory grows when a 256 MiB array is allocated there (CUDA and
+        # nvidia-smi orderings need not agree). Then planning must not grow
+        # memory on any other GPU.
+        m0 = process_gpu_mib()
+        probe = cp.zeros(64 << 20, dtype=cp.float32)
+        cp.cuda.runtime.deviceSynchronize()
+        m1 = process_gpu_mib()
+        del probe
+        P = mr_aha.aha_nufft_plan(cfg, traj)
+        cp.cuda.runtime.deviceSynchronize()
+        m2 = process_gpu_mib()
+        if m0 or m1:
+            here = [b for b in m1 if m1[b] > m0.get(b, 0)]
+            elsewhere = [b for b in m2 if m2[b] > m1.get(b, 0) and b not in here]
+            rep.ok(len(here) == 1 and not elsewhere,
+                   f"aha_nufft_plan on device {k} allocates only there "
+                   f"(device {k} = {here}, grew elsewhere: {elsewhere})")
+        else:
+            print("  nvidia-smi unavailable: allocation check skipped")
+        rep.ok(P.device == k, f"plan.device == {k} ({P.device})")
+        y = P.apply(x, S, phi2)
+        with mr_aha.create_op(cfg, S, phi2, traj, method="nufft") as op:
+            rep.close_to(y, op(x), TOL_REF, f"aha_nufft_plan on device {k} vs nufft op")
+    # Another device current: refuse instead of running on the wrong context.
+    with cp.cuda.Device(other):
+        rep.raises(RuntimeError, lambda: P.apply(x, S, phi2),
+                   "aha_nufft_plan.apply with another device current", f"device {k}")
+        # Inputs on another device than the plan's.
+        x2 = cp.array(x)  # a copy on device `other`
+    with cp.cuda.Device(k):
+        rep.raises(ValueError, lambda: P.apply(x2, S, phi2),
+                   "aha_nufft_plan.apply on an array from another device",
+                   f"device {other}")
+    P.close()
+    cp.cuda.Device(devices[0]).use()
+
+
 def main() -> int:
     """Run the checks; return 1 on any failure."""
     import cupy as cp  # noqa: PLC0415
@@ -612,6 +686,7 @@ def main() -> int:
         print("multi-GPU checks skipped (fewer than 2 GPUs or --single-only)")
     else:
         multi_gpu(rep, rng, devices, args.quick)
+        nufft_plan_device(rep, rng, devices)
     print(f"{rep.count - rep.failed}/{rep.count} checks passed")
     return 1 if rep.failed else 0
 
