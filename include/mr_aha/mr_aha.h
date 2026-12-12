@@ -85,6 +85,22 @@
  * scalar configuration values are passed by value on the host through
  * ::mr_config.
  *
+ * @section mr_array_device Which GPU the arrays live on (CUDA)
+ *
+ * Every call runs on one device: ::mr_config::gpu_device_id, or the current
+ * device when it is -1, for the stateless functions; the plan's device for
+ * ::mr_aha_plan_execute (fixed when the plan is created, also with -1); the
+ * primary device for ::mr_op_create and ::mr_op_execute. Every array argument
+ * must live there. Before launching anything the call asks the driver where
+ * each pointer lives (`cudaPointerGetAttributes`, a host-side query of well
+ * under a microsecond that does not synchronize) and returns
+ * ::MR_ERR_INVALID_ARG, with ::mr_last_error naming the array and both
+ * devices, for memory of another device or for host memory the device cannot
+ * access. Managed and page-locked host memory are accepted. Such a call
+ * launches nothing and leaves the caller's current device unchanged; without
+ * the check it would abort the process with an illegal-address error. The
+ * Metal backend has one GPU and does not check.
+ *
  * @section mr_precision Precision
  *
  * The library is single precision (`complexFloat` / ::mr_complex) throughout,
@@ -224,7 +240,9 @@ typedef struct MR_ALIGN8 mr_complex_s {
  */
 typedef enum mr_status {
     MR_SUCCESS            =  0, /**< Operation completed successfully.        */
-    MR_ERR_INVALID_ARG    = -1, /**< A NULL pointer or nonsensical size.      */
+    MR_ERR_INVALID_ARG    = -1, /**< A NULL pointer, nonsensical size, or an
+                                     array on another GPU than the call's
+                                     (see @ref mr_array_device).              */
     MR_ERR_INVALID_CONFIG = -2, /**< ::mr_config failed validation.           */
     MR_ERR_ALLOC          = -3, /**< A GPU memory allocation failed.          */
     MR_ERR_CUDA           = -4, /**< A CUDA runtime call failed.              */
@@ -383,8 +401,10 @@ typedef struct mr_config {
 
     /** CUDA device to run on. Default 0. Set to -1 to keep the caller's
      *  current device (recommended when interoperating with MATLAB gpuArray or
-     *  CuPy, which manage the current device themselves). Ignored by the
-     *  Metal backend, which always uses the system's default GPU. */
+     *  CuPy, which manage the current device themselves). Every array passed
+     *  with this configuration must live on that device (see
+     *  @ref mr_array_device). Ignored by the Metal backend, which always uses
+     *  the system's default GPU. */
     int gpu_device_id;
 
     /** CUDA stream (`cudaStream_t`) for all work, or NULL for the default
@@ -529,7 +549,8 @@ MR_EXPORT int64_t mr_se_size(const mr_config *cfg);
 /** @brief Opaque, reusable @f$A^H A@f$ plan. Create with ::mr_aha_plan_create.
  *
  *  A plan is bound to the device and stream of the configuration it was
- *  created with. It must not be executed concurrently from several host
+ *  created with; with ::mr_config::gpu_device_id -1, to the device that was
+ *  current then. It must not be executed concurrently from several host
  *  threads, because all executions share the plan's padded work buffers;
  *  separate plans are independent. */
 typedef struct mr_aha_plan_s *mr_aha_plan;
@@ -625,7 +646,8 @@ MR_EXPORT int mr_aha_plan_create(const mr_config *cfg, mr_aha_plan *plan_out);
  * @param[out] d_AhAx      Device output array, same shape and size as @p d_x.
  *                         Fully overwritten; need not be pre-zeroed.
  * @return ::MR_SUCCESS, ::MR_ERR_INVALID_ARG (NULL plan or array, aliasing,
- *         missing mask), ::MR_ERR_CUDA / ::MR_ERR_CUFFT for launch and
+ *         missing mask, an array not on the plan's device), ::MR_ERR_CUDA /
+ *         ::MR_ERR_CUFFT for launch and
  *         cuFFT failures, or ::MR_ERR_UNSUPPORTED from the block-diagonal
  *         kernel launcher. Errors raised asynchronously by the kernels
  *         surface only at a later synchronization.
@@ -702,7 +724,8 @@ MR_EXPORT int mr_aha_toeplitz(const mr_config  *cfg,
  *
  * The *primary* device is ::mr_config::gpu_device_id, or the current device
  * when that is -1 (MATLAB gpuArray and CuPy callers). Every array argument of
- * ::mr_op_create and ::mr_op_execute lives there. ::mr_op_options::devices
+ * ::mr_op_create and ::mr_op_execute lives there; arrays of another device
+ * are refused with ::MR_ERR_INVALID_ARG (see @ref mr_array_device). ::mr_op_options::devices
  * selects further devices of the same node; the primary always takes part.
  * By default (no devices) the operator runs on the primary device only, with
  * no overhead over the single-GPU primitives: no worker streams, no peer

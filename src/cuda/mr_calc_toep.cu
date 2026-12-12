@@ -711,10 +711,14 @@ extern "C" int mr_calc_toep(const mr_config *cfg, const mr_complex *d_phi2,
     const int status = mr_config_validate(cfg);
     if (status != MR_SUCCESS) return status;
 
-    /* Run on cfg->gpu_device_id and restore the caller's device on every
-     * exit path, success or failure. */
+    /* Run on cfg->gpu_device_id (the current device when -1), where every
+     * array must live, and restore the caller's device on every exit path,
+     * success or failure. */
+    const mr_array_arg arrays[] = {{"d_phi2", d_phi2}, {"d_traj", d_traj},
+                                   {"d_mask", d_mask}, {"d_phi2_toep", d_phi2_toep}};
     int prev = -1;
     int rc = mr_toep_push_device(cfg, &prev);
+    if (rc == MR_SUCCESS) rc = mr_check_arrays("mr_calc_toep", -1, arrays, 4);
     if (rc == MR_SUCCESS)
         rc = mr_calc_toep_impl(cfg, d_phi2, d_traj, Ntrajs, Nkx, d_mask,
                                d_phi2_toep);
@@ -846,8 +850,12 @@ extern "C" int mr_calc_toep_from_psf(const mr_config *cfg,
         MR_REQUIRE(d_mask != NULL, "mr_calc_toep_from_psf: d_mask is required "
                    "when is_masked is set");
 
+    const mr_array_arg arrays[] = {{"d_psf", d_psf}, {"d_mask", d_mask},
+                                   {"d_phi2_toep", d_phi2_toep}};
     int prev = -1;
     int rc = mr_toep_push_device(cfg, &prev);
+    if (rc == MR_SUCCESS)
+        rc = mr_check_arrays("mr_calc_toep_from_psf", -1, arrays, 3);
     if (rc == MR_SUCCESS)
         rc = mr_calc_toep_from_psf_impl(cfg, d_psf, t0, n_comp, d_mask,
                                         d_phi2_toep);
