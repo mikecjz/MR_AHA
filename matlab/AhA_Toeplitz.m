@@ -67,6 +67,11 @@ function AhAx = AhA_Toeplitz(x, SEs, phi2_toep, config, mask)
     % The backend decides where arrays must live: gpuArrays for CUDA,
     % ordinary (unified-memory) arrays for Metal.
     narginchk(4, 5);
+    if nargin < 5, mask = []; end
+    % gpuArrays of a GPU that is no longer selected:
+    % MR_AHA:AhA_Toeplitz:deviceChanged.
+    mr_check_gpu('AhA_Toeplitz', 'x', x, 'SEs', SEs, 'phi2_toep', phi2_toep, ...
+                 'mask', mask);
     metal = strcmp(mr_backend(), 'metal');
 
     % Coerce the three data arrays to complex single on the backend's side;
@@ -81,7 +86,7 @@ function AhAx = AhA_Toeplitz(x, SEs, phi2_toep, config, mask)
     % ---- Unmasked call ---------------------------------------------------
     % No mask: only valid for an unmasked config (a masked phi2_toep cannot
     % be placed on the grid without its indices).
-    if nargin < 5 || isempty(mask)
+    if isempty(mask)
         if isfield(config, 'is_masked') && config.is_masked
             error('MR_AHA:AhA_Toeplitz:missingMask', ...
                   'config.is_masked is true, so a mask must be supplied.');

@@ -67,6 +67,8 @@ classdef aha_nufft_plan < handle
 %     'MR_AHA:nufft:deviceChanged' when another gpuDevice is selected, and
 %     'MR_AHA:nufft:deviceReset' after reset(gpuDevice) or after the plan's
 %     device was deselected and selected again. Build a new plan then.
+%     Deleting such a plan only drops it: its GPU memory went with the
+%     reset.
 %
 %   APPLY INPUTS
 %     x       complex single gpuArray, [Nx, Ny, L] ('2D') or [Nx, Ny, Nz, L].
@@ -357,7 +359,15 @@ classdef aha_nufft_plan < handle
             %DELETE  Free the cufinufft plans.
 
             % Release whatever this backend created; the fields are empty for
-            % the other backend.
+            % the other backend. After reset(gpuDevice), or once another
+            % gpuDevice was selected, the plans' CUDA context is gone and
+            % cufinufft's destroy would free dangling handles and crash
+            % MATLAB: mark them destroyed instead (an empty mwptr is
+            % cufinufft_plan's own "already destroyed").
+            if ~isempty(obj.t1) && ~existsOnGPU(obj.sentinel)
+                if isvalid(obj.t1), obj.t1.mwptr = ''; end
+                if isvalid(obj.t2), obj.t2.mwptr = ''; end
+            end
             if ~isempty(obj.t1) && isvalid(obj.t1), delete(obj.t1); end
             if ~isempty(obj.t2) && isvalid(obj.t2), delete(obj.t2); end
             if ~isempty(obj.py), obj.py.close(); end

@@ -56,6 +56,9 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
      * fields (n_dim, phi2_dim, L, eps, mem_fraction, ...). */
     mr_config cfg;
     mr_mex_parse_config(prhs[2], &cfg, MR_ID);
+    /* gpuArrays live on MATLAB's current GPU; another configured device
+     * is refused (MR_ID ":wrongDevice"). */
+    mr_mex_check_config_device(&cfg, MR_ID);
 
     /* ---- Inputs --------------------------------------------------------- */
     /* Borrow the inputs as read-only mxGPUArrays (no copy for gpuArrays).

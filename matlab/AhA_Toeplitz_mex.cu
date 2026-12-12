@@ -82,6 +82,9 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
      * given explicitly is recorded so it is not overwritten by inference. */
     mr_config cfg;
     mr_mex_parse_config(prhs[3], &cfg, MR_ID);
+    /* gpuArrays live on MATLAB's current GPU; another configured device
+     * is refused (MR_ID ":wrongDevice"). */
+    mr_mex_check_config_device(&cfg, MR_ID);
     const int user_coils = (mr_mex_field(prhs[3], "n_coils") != NULL);
 
     /* ---- Inputs --------------------------------------------------------- */

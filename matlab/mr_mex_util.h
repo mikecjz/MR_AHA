@@ -17,6 +17,9 @@
 #include "mr_mex_config.h"
 #include "gpu/mxGPUArray.h"
 
+#include <cuda_runtime.h>
+#include <stdio.h>
+
 /**
  * @brief Verify that a gpuArray is single precision and complex.
  * @param[in] a    The array to check.
@@ -37,6 +40,34 @@ static void mr_mex_check_complex_single(const mxGPUArray *a, const char *name,
                           "%s must be complex. Use complex(%s) in MATLAB if it "
                           "happens to be real-valued.",
                           name, name);
+}
+
+/**
+ * @brief Refuse a `config.gpu_device_id` other than MATLAB's current GPU.
+ *
+ * gpuArrays, including the outputs a gateway creates, always live on
+ * MATLAB's current gpuDevice, so a call configured for another device would
+ * hand the library arrays of the wrong GPU. -1 (the default) means the
+ * current device and always passes. Raises `<id>:wrongDevice`.
+ *
+ * @param[in] cfg Parsed configuration.
+ * @param[in] id  Error identifier prefix (`MR_AHA:<function>`).
+ */
+static void mr_mex_check_config_device(const mr_config *cfg, const char *id)
+{
+    if (cfg->gpu_device_id < 0) return;
+    int cur = -1;
+    if (cudaGetDevice(&cur) != cudaSuccess) cur = -1;
+    if (cfg->gpu_device_id == cur) return;
+    char full[96];
+    snprintf(full, sizeof(full), "%s:wrongDevice", id);
+    mexErrMsgIdAndTxt(full,
+                      "config.gpu_device_id = %d (gpuDevice(%d)), but MATLAB's "
+                      "current GPU is gpuDevice(%d), where the gpuArrays and "
+                      "outputs live. Select it with gpuDevice(%d) first, or "
+                      "leave config.gpu_device_id at -1.",
+                      cfg->gpu_device_id, cfg->gpu_device_id + 1, cur + 1,
+                      cfg->gpu_device_id + 1);
 }
 
 /**

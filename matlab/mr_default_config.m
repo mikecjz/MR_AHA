@@ -25,8 +25,13 @@ function config = mr_default_config(traj_type, n_dim, L, varargin)
 %     'mem_fraction'   share of free GPU memory CALC_TOEP and MR_AHA may
 %                      use for their working buffers, default 0.5.
 %     'gpu_device_id'  -1 (default) keeps MATLAB's currently selected GPU.
-%                      (MR_AHA ignores it: its primary GPU is always the
-%                      current gpuDevice; see its 'devices' argument.)
+%                      Any other value must be that GPU's CUDA ordinal
+%                      (gpuDevice().Index - 1), because gpuArrays live on
+%                      the current gpuDevice: CALC_TOEP, CALC_MASK and
+%                      AHA_TOEPLITZ raise 'MR_AHA:<function>:wrongDevice'
+%                      otherwise. (MR_AHA ignores it: its primary GPU is
+%                      always the current gpuDevice; see its 'devices'
+%                      argument.)
 %     'verbose'        false (default).
 %
 %   OUTPUT
