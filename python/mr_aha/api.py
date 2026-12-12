@@ -26,6 +26,15 @@ Every array must be a C-contiguous CuPy array resident on the GPU; ``complex64``
 for the data arrays, ``float32`` for ``traj`` and ``int64`` for ``mask``.
 Masks use **0-based** linear indices into the centered upsampled grid.
 
+Devices
+-------
+A call runs on ``cfg.gpu_device_id``, or on CuPy's current device when that
+is -1 (the default); an :class:`AhAOp` runs on the device it was created on
+(its primary device). Every array argument must live on that device:
+an array on another GPU raises :class:`ValueError` naming both devices.
+Outputs the functions allocate are created on that device too, whichever
+device is current.
+
 Gram blocks
 -----------
 The temporal basis :math:`\\Phi` is **rank x time** (MATLAB ``Phi_rt``,
@@ -55,22 +64,25 @@ Which array library is used is decided at run time by
 :func:`mr_aha.backend`: on **CUDA** every array is a CuPy device array and
 the library receives device pointers; on **Metal** every array is a NumPy
 array and the library receives host addresses in unified memory. The
-private helpers :func:`_xp` and :func:`_ptr` implement that switch; all
-public functions go through them.
+private helpers :func:`_xp` and :func:`_ptr` implement that switch (and
+:func:`_device` / :func:`_on` the device rules above); all public functions
+go through them.
 
 Calling pattern
 ---------------
 Every public function follows the same structure: validate sizes against
 the configuration (in Python, so that errors name the argument and mention
 the reversed shapes), allocate the output with the backend's array module
-when none is given, convert each array to a raw pointer with :func:`_ptr`
-(which also checks type, dtype and contiguity), call the C entry point, and
-turn a non-zero status into :class:`MRError` with :func:`mr_aha._lib.check`.
+on the call's device when none is given, convert each array to a raw pointer
+with :func:`_ptr` (which also checks type, dtype, contiguity and device), call
+the C entry point, and turn a non-zero status into :class:`MRError` with
+:func:`mr_aha._lib.check`.
 No array data is ever copied or transposed by this module.
 """
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import numbers
 from typing import Optional, Sequence
@@ -152,7 +164,41 @@ def _xp():
     return numpy
 
 
-def _ptr(array, name: str, dtype, allow_none: bool = False):
+def _device(cfg) -> Optional[int]:
+    """The CUDA device a call with ``cfg`` runs on.
+
+    Args:
+        cfg: Configuration; its ``gpu_device_id``, or the current CuPy device
+            when that is -1.
+
+    Returns:
+        The CUDA ordinal, or ``None`` on the Metal backend (one GPU, nothing
+        to check).
+    """
+    if backend() != "cuda":
+        return None
+    if cfg.gpu_device_id >= 0:
+        return int(cfg.gpu_device_id)
+    return int(_cupy().cuda.runtime.getDevice())
+
+
+def _on(device: Optional[int]):
+    """Context manager that makes ``device`` current while outputs are
+    allocated, so they live where the library writes them.
+
+    Args:
+        device: CUDA ordinal from :func:`_device`, or ``None`` (Metal).
+
+    Returns:
+        ``cupy.cuda.Device(device)``, or a no-op context for ``None``.
+    """
+    if device is None:
+        return contextlib.nullcontext()
+    return _cupy().cuda.Device(device)
+
+
+def _ptr(array, name: str, dtype, allow_none: bool = False,
+         device: Optional[int] = None):
     """Validate an array and return the raw pointer the C API expects.
 
     For the CUDA backend the array must be a CuPy array and the pointer is a
@@ -164,6 +210,8 @@ def _ptr(array, name: str, dtype, allow_none: bool = False):
         name: Argument name, used in error messages.
         dtype: Required dtype, as a NumPy dtype specifier.
         allow_none: Whether ``None`` is acceptable.
+        device: CUDA ordinal the call runs on (from :func:`_device`); a CuPy
+            array on another device is rejected. ``None`` skips the check.
 
     Returns:
         The pointer as an ``int``, or ``None``.
@@ -171,13 +219,14 @@ def _ptr(array, name: str, dtype, allow_none: bool = False):
     Raises:
         TypeError: If the array is not of the backend's array type or does not
             have the required dtype.
-        ValueError: If the array is not C-contiguous.
+        ValueError: If the array is not C-contiguous, or lives on another
+            device than ``device``.
 
     Note:
-        Only type, dtype and contiguity are checked here; the element count
-        is checked by the callers (:func:`_check_size`). On CUDA the array is
-        assumed to live on the device the library will use; that is not
-        checked.
+        Only type, dtype, contiguity and device are checked here; the element
+        count is checked by the callers (:func:`_check_size`). The library
+        checks the device again, so a call never launches on arrays of
+        another GPU (which used to abort the process).
     """
     # --- NULL handling: optional arguments (mask, ...) map to a C NULL. ---
     if array is None:
@@ -206,6 +255,13 @@ def _ptr(array, name: str, dtype, allow_none: bool = False):
     # --- Raw address: host address for NumPy, device pointer for CuPy. ---
     if xp.__name__ == "numpy":
         return array.ctypes.data
+    # --- Device: a kernel on `device` cannot read another GPU's memory. ---
+    if device is not None and array.device.id != device:
+        raise ValueError(
+            f"{name} is on CUDA device {array.device.id}, but this call runs on "
+            f"device {device}; create it inside `with cupy.cuda.Device({device}):` "
+            f"or run the call on device {array.device.id}"
+        )
     return array.data.ptr
 
 def make_config(
@@ -243,7 +299,8 @@ def make_config(
             shared by every rank.
         eps: cufinufft tolerance used by :func:`calc_toep`.
         gpu_device_id: CUDA device, or ``-1`` (default) to use whichever device
-            is current, which is what CuPy callers want.
+            is current, which is what CuPy callers want. Every array passed
+            with this configuration must live on that device.
         stream: A :class:`cupy.cuda.Stream`, a raw stream handle, or ``None``.
         mem_fraction: Share of the free device memory :func:`calc_toep` may use.
         verbose: Print per-stage progress.
@@ -474,7 +531,8 @@ def calc_mask(cfg: MRConfig, traj, *, radius: Optional[int] = None):
         (column-major).
 
     Raises:
-        ValueError: If ``traj`` is malformed.
+        ValueError: If ``traj`` is malformed or on another GPU than the one
+            the call runs on.
         MRError: If the library reports a failure.
     """
     # --- Validate the trajectory and override the radius on a private copy
@@ -485,23 +543,27 @@ def calc_mask(cfg: MRConfig, traj, *, radius: Optional[int] = None):
     if radius is not None:
         c.mask_radius = int(radius)
 
-    # --- Worst-case output buffer: every upsampled grid point kept
-    #     (mr_pad_size entries), plus a host int64 for the actual count. ---
-    buf = xp.empty(int(lib.mr_pad_size(ctypes.byref(c))), dtype=xp.int64)
-    n = ctypes.c_int64(0)
-    check(
-        lib.mr_calc_mask(
-            ctypes.byref(c),
-            _ptr(traj, "traj", "float32"),
-            ctypes.c_int64(Ntrajs),
-            ctypes.c_int64(Nkx),
-            _ptr(buf, "mask", "int64"),
-            ctypes.byref(n),
-        ),
-        "mr_calc_mask",
-    )
-    # --- Shrink to the retained count. ---
-    mask = buf[: n.value].copy()  # shrink to fit and release the worst case
+    # --- Worst-case output buffer on the device the call runs on: every
+    #     upsampled grid point kept (mr_pad_size entries), plus a host int64
+    #     for the actual count. ---
+    dev = _device(c)
+    p_traj = _ptr(traj, "traj", "float32", device=dev)
+    with _on(dev):
+        buf = xp.empty(int(lib.mr_pad_size(ctypes.byref(c))), dtype=xp.int64)
+        n = ctypes.c_int64(0)
+        check(
+            lib.mr_calc_mask(
+                ctypes.byref(c),
+                p_traj,
+                ctypes.c_int64(Ntrajs),
+                ctypes.c_int64(Nkx),
+                _ptr(buf, "mask", "int64"),
+                ctypes.byref(n),
+            ),
+            "mr_calc_mask",
+        )
+        # --- Shrink to the retained count. ---
+        mask = buf[: n.value].copy()  # shrink to fit and release the worst case
     del buf
     return mask
 
@@ -575,6 +637,7 @@ def calc_toep(cfg: MRConfig, phi2, traj, mask=None, out=None,
             upsampled grid, typically from :func:`calc_mask`. Required when
             ``cfg.is_masked``.
         out: Optional pre-allocated ``complex64`` output of the right size.
+            Allocated on the device the call runs on when not given.
         nufft: Where the type-1 NUFFT runs. ``None`` (default) picks
             ``'library'`` on the CUDA backend (cufinufft inside the C library,
             one call) and ``'mlx'`` on the Metal backend (mlx-nufft in Python,
@@ -587,8 +650,9 @@ def calc_toep(cfg: MRConfig, phi2, traj, mask=None, out=None,
         shaped as described by :func:`phi2_toep_shape`.
 
     Raises:
-        ValueError: If an array has the wrong size or a mask is missing, or
-            ``nufft`` names an unknown engine.
+        ValueError: If an array has the wrong size, is on another GPU than
+            the one the call runs on, or a mask is missing, or ``nufft``
+            names an unknown engine.
         ImportError: If the selected NUFFT engine is not installed.
         MRError: If the library reports a failure.
 
@@ -605,8 +669,10 @@ def calc_toep(cfg: MRConfig, phi2, traj, mask=None, out=None,
     #     _ptr below). ---
     shape = phi2_toep_shape(cfg)
     expected = int(lib.mr_phi2_toep_size(ctypes.byref(cfg)))
+    dev = _device(cfg)
     if out is None:
-        out = xp.empty(shape, dtype=xp.complex64)
+        with _on(dev):
+            out = xp.empty(shape, dtype=xp.complex64)
     else:
         _check_size(out, expected, "out")
 
@@ -615,11 +681,15 @@ def calc_toep(cfg: MRConfig, phi2, traj, mask=None, out=None,
     if nufft is None:
         nufft = "library" if backend() == "cuda" else "mlx"
     if nufft != "library":
-        # Validate the pointers' types up front, then run the two stages.
-        _ptr(phi2, "phi2", "complex64")
-        _ptr(traj, "traj", "float32")
+        # Validate the arrays up front, then run the two stages on the
+        # device the library uses.
+        _ptr(phi2, "phi2", "complex64", device=dev)
+        _ptr(traj, "traj", "float32", device=dev)
+        _ptr(mask, "mask", "int64", allow_none=True, device=dev)
+        _ptr(out, "out", "complex64", device=dev)
         from ._psf import calc_toep_two_stage  # noqa: PLC0415
-        calc_toep_two_stage(cfg, phi2, traj, mask, out, nufft, xp, _ptr)
+        with _on(dev):
+            calc_toep_two_stage(cfg, phi2, traj, mask, out, nufft, xp, _ptr)
         return out
 
     # --- One-shot library path: mr_calc_toep does the NUFFT, inverse FFT,
@@ -627,12 +697,12 @@ def calc_toep(cfg: MRConfig, phi2, traj, mask=None, out=None,
     check(
         lib.mr_calc_toep(
             ctypes.byref(cfg),
-            _ptr(phi2, "phi2", "complex64"),
-            _ptr(traj, "traj", "float32"),
+            _ptr(phi2, "phi2", "complex64", device=dev),
+            _ptr(traj, "traj", "float32", device=dev),
             ctypes.c_int64(int(Ntrajs)),
             ctypes.c_int64(int(Nkx)),
-            _ptr(mask, "mask", "int64", allow_none=True),
-            _ptr(out, "out", "complex64"),
+            _ptr(mask, "mask", "int64", allow_none=True, device=dev),
+            _ptr(out, "out", "complex64", device=dev),
         ),
         "mr_calc_toep",
     )
@@ -642,8 +712,8 @@ def calc_toep(cfg: MRConfig, phi2, traj, mask=None, out=None,
 def aha_toeplitz(cfg: MRConfig, x, SEs, phi2_toep, mask=None, out=None):
     """One-shot, stateless Toeplitz :math:`A^H A` (``mr_aha_toeplitz``).
 
-    The low-level primitive: applies a finished kernel once, on the current
-    device, creating and destroying the working buffers on every call. Use
+    The low-level primitive: applies a finished kernel once, on
+    ``cfg.gpu_device_id`` (or the current device), creating and destroying the working buffers on every call. Use
     :func:`create_op` for anything applied more than once (it builds the
     kernel from the Gram blocks, keeps every buffer and can be multi-GPU).
 
@@ -664,7 +734,8 @@ def aha_toeplitz(cfg: MRConfig, x, SEs, phi2_toep, mask=None, out=None):
         shaped like ``x``.
 
     Raises:
-        ValueError: If an array has the wrong size or a mask is missing.
+        ValueError: If an array has the wrong size, is on another GPU than
+            the one the call runs on, or a mask is missing.
         MRError: If the library reports a failure.
 
     Note:
@@ -680,21 +751,23 @@ def aha_toeplitz(cfg: MRConfig, x, SEs, phi2_toep, mask=None, out=None):
                 "phi2_toep")
     if cfg.is_masked and mask is None:
         raise ValueError("cfg.is_masked is set, so a mask is required")
-    # --- Output buffer (fully overwritten by the library, so np/cp.empty
-    #     is enough). ---
+    # --- Output buffer on the device the call runs on (fully overwritten
+    #     by the library, so np/cp.empty is enough). ---
+    dev = _device(cfg)
     if out is None:
-        out = xp.empty(x.shape, dtype=xp.complex64)
+        with _on(dev):
+            out = xp.empty(x.shape, dtype=xp.complex64)
     else:
         _check_size(out, x.size, "out")
     # --- One call: plan create + execute + destroy inside the library. ---
     check(
         lib.mr_aha_toeplitz(
             ctypes.byref(cfg),
-            _ptr(x, "x", "complex64"),
-            _ptr(SEs, "SEs", "complex64"),
-            _ptr(phi2_toep, "phi2_toep", "complex64"),
-            _ptr(mask, "mask", "int64", allow_none=True),
-            _ptr(out, "out", "complex64"),
+            _ptr(x, "x", "complex64", device=dev),
+            _ptr(SEs, "SEs", "complex64", device=dev),
+            _ptr(phi2_toep, "phi2_toep", "complex64", device=dev),
+            _ptr(mask, "mask", "int64", allow_none=True, device=dev),
+            _ptr(out, "out", "complex64", device=dev),
         ),
         "mr_aha_toeplitz",
     )
@@ -850,7 +923,7 @@ class AhAOp:
 
         Raises:
             ValueError: On inconsistent arguments (sizes, method, devices,
-                masked NUFFT).
+                masked NUFFT), or an array on another GPU than the primary.
             MRError: If the library reports a failure.
             ImportError: On Metal, if MLX / mlx-nufft is missing.
         """
@@ -861,6 +934,8 @@ class AhAOp:
         self._handle = ctypes.c_void_p()
         self._keep = ()
         self._impl = None
+        # Primary device: every input and output lives there (None on Metal).
+        self._device = _device(cfg)
         # --- Method: normalize to its canonical string. ---
         self._method = OpMethod._TO_STR[OpMethod.parse(method)]
         is_nufft = self._method == "nufft"
@@ -928,13 +1003,16 @@ class AhAOp:
         # --- Inputs struct, filled positionally in the C field order
         #     (d_SEs, d_phi2, d_traj, Ntrajs, Nkx, d_mask, d_phi2_toep);
         #     _ptr validates each array and yields its raw address. ---
+        dev = self._device
         inp = MROpInputs(
-            _ptr(SEs, "SEs", "complex64"),
-            _ptr(phi2, "phi2", "complex64", allow_none=_phi2_toep is not None),
-            _ptr(traj, "traj", "float32", allow_none=_phi2_toep is not None),
+            _ptr(SEs, "SEs", "complex64", device=dev),
+            _ptr(phi2, "phi2", "complex64", allow_none=_phi2_toep is not None,
+                 device=dev),
+            _ptr(traj, "traj", "float32", allow_none=_phi2_toep is not None,
+                 device=dev),
             int(Ntrajs), int(Nkx),
-            _ptr(mask, "mask", "int64", allow_none=True),
-            _ptr(_phi2_toep, "_phi2_toep", "complex64", allow_none=True),
+            _ptr(mask, "mask", "int64", allow_none=True, device=dev),
+            _ptr(_phi2_toep, "_phi2_toep", "complex64", allow_none=True, device=dev),
         )
         # Arrays used in place must outlive the operator.
         # (phi2 and traj are not kept: the library always transforms them
@@ -1057,7 +1135,8 @@ class AhAOp:
 
         Raises:
             RuntimeError: If the operator has been closed.
-            ValueError: If ``x`` or ``out`` has the wrong size.
+            ValueError: If ``x`` or ``out`` has the wrong size or is not on
+                the operator's primary device.
             MRError: If the library reports a failure.
 
         Note:
@@ -1074,13 +1153,16 @@ class AhAOp:
         if self._impl is not None:
             SEs, phi2 = self._keep
             return self._impl.apply(x, SEs, phi2, out=out)
-        # --- Library operator: allocate the output (fully overwritten) and
-        #     execute; asynchronous on CUDA, ordered on cfg.stream. ---
+        # --- Library operator: allocate the output (fully overwritten) on
+        #     the primary device and execute; asynchronous on CUDA, ordered on
+        #     cfg.stream. ---
+        dev = self._device
         if out is None:
-            out = xp.empty(x.shape, dtype=xp.complex64)
+            with _on(dev):
+                out = xp.empty(x.shape, dtype=xp.complex64)
         check(
-            lib.mr_op_execute(self._handle, _ptr(x, "x", "complex64"),
-                              _ptr(out, "out", "complex64")),
+            lib.mr_op_execute(self._handle, _ptr(x, "x", "complex64", device=dev),
+                              _ptr(out, "out", "complex64", device=dev)),
             "mr_op_execute",
         )
         return out

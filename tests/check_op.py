@@ -34,6 +34,13 @@ reference :class:`mr_aha.aha_nufft_plan` must allocate only on that device
 operator to ``TOL_REF``, and refuse to run with another device current or on
 arrays from another device.
 
+**Array devices** (with two GPUs, before the multi-GPU checks): every entry
+point, and the library itself, refuses arrays that live on another GPU than
+the one the call runs on (``gpu_device_id``, the current device for -1, an
+operator's primary device) with an error naming both devices instead of
+aborting the process, and allocates its outputs on that device even when
+another one is current.
+
 **References and tolerances.** Nothing here compares against a stored file;
 every reference is computed on the fly from the same random inputs:
 
@@ -607,6 +614,82 @@ def multi_gpu(rep: Report, rng, devices: list, quick: bool) -> None:
     os.environ.pop("MR_AHA_MGPU_MIN_WORK", None)
 
 
+def array_device(rep: Report, rng, devices: list) -> None:
+    """Arrays on another GPU than the one a call runs on (see the module
+    docstring). Uses devices[0] (current throughout) and devices[1]."""
+    import cupy as cp  # noqa: PLC0415
+    a, b = devices[0], devices[1]
+    print(f"[array devices: {a} current, arrays on {b}]", flush=True)
+    cp.cuda.Device(a).use()
+    with cp.cuda.Device(b):
+        kw, x, S, phi2, traj = synthetic("2d", rng)
+    xa = cp.array(x)  # a copy on device a
+    cfg = make_cfg(kw)  # gpu_device_id = -1: runs on device a
+
+    # gpu_device_id = -1 runs on the current device a: every entry point must
+    # refuse the arrays of device b with a ValueError naming both devices,
+    # instead of handing their pointers to kernels on device a.
+    want = f"is on CUDA device {b}, but this call runs on device {a}"
+    rep.raises(ValueError, lambda: mr_aha.calc_mask(cfg, traj), "calc_mask", want)
+    rep.raises(ValueError, lambda: mr_aha.calc_toep(cfg, phi2, traj), "calc_toep", want)
+    with cp.cuda.Device(b):
+        K = mr_aha.calc_toep(cfg, phi2, traj)
+        ref = mr_aha.aha_toeplitz(cfg, x, S, K)
+    rep.raises(ValueError, lambda: mr_aha.aha_toeplitz(cfg, x, S, K), "aha_toeplitz",
+               want)
+    for method in ("toeplitz", "nufft"):
+        rep.raises(ValueError, lambda: mr_aha.create_op(cfg, S, phi2, traj,
+                                                        method=method),
+                   f"create_op ({method})", want)
+    # The library checks too: a raw call that bypasses the Python checks
+    # returns an error instead of aborting the process.
+    import ctypes  # noqa: PLC0415
+    out_a = cp.empty_like(xa)
+    rep.raises(mr_aha.MRError, lambda: mr_aha._lib.check(mr_aha._lib.lib.mr_aha_toeplitz(
+        ctypes.byref(cfg), xa.data.ptr, S.data.ptr, K.data.ptr, None, out_a.data.ptr),
+        "mr_aha_toeplitz"), "mr_aha_toeplitz in C, SEs on another device",
+        f"d_SEs is on CUDA device {b}")
+
+    # gpu_device_id = b while device a is current: the arrays of device b are
+    # right, and every output is allocated on device b.
+    cfg_b = make_cfg(kw, gpu_device_id=b)
+    mask = mr_aha.calc_mask(cfg_b, traj)
+    rep.ok(mask.device.id == b, f"gpu_device_id={b}: calc_mask output on device "
+                                f"{mask.device.id}")
+    Kb = mr_aha.calc_toep(cfg_b, phi2, traj)
+    rep.ok(Kb.device.id == b, f"gpu_device_id={b}: calc_toep output on device "
+                              f"{Kb.device.id}")
+    yb = mr_aha.aha_toeplitz(cfg_b, x, S, Kb)
+    rep.ok(yb.device.id == b, f"gpu_device_id={b}: aha_toeplitz output on device "
+                              f"{yb.device.id}")
+    with cp.cuda.Device(b):
+        rep.close_to(Kb, K, TOL_SAME, f"gpu_device_id={b}: calc_toep vs current {b}")
+        rep.close_to(yb, ref, TOL_SAME, f"gpu_device_id={b}: aha_toeplitz vs current {b}")
+    want_b = f"is on CUDA device {a}, but this call runs on device {b}"
+    rep.raises(ValueError, lambda: mr_aha.aha_toeplitz(cfg_b, xa, S, Kb),
+               f"gpu_device_id={b}, x on device {a}", want_b)
+    rep.raises(ValueError, lambda: mr_aha.calc_toep(cfg_b, phi2, traj,
+                                                    out=cp.empty(Kb.shape, cp.complex64)),
+               f"gpu_device_id={b}, out on device {a}", want_b)
+
+    # An operator runs on its primary device, whichever device is current
+    # when it is applied: arrays of the primary pass, others are refused.
+    for method in ("toeplitz", "nufft"):
+        with mr_aha.create_op(cfg_b, S, phi2, traj, method=method) as op:
+            rep.ok(op.info["devices"] == [b], f"{method} op with gpu_device_id={b}: "
+                                              f"devices {op.info['devices']}")
+            y = op(x)
+            rep.ok(y.device.id == b, f"{method} op: output on device {y.device.id}")
+            with cp.cuda.Device(b):
+                rep.close_to(y, ref, TOL_METHODS, f"{method} op on device {b} vs "
+                                                  f"aha_toeplitz")
+            rep.raises(ValueError, lambda: op(xa), f"{method} op, x on device {a}",
+                       want_b)
+            rep.raises(ValueError, lambda: op(x, out=cp.empty_like(xa)),
+                       f"{method} op, out on device {a}", want_b)
+    rep.ok(cp.cuda.runtime.getDevice() == a, "current device unchanged")
+
+
 def nufft_plan_device(rep: Report, rng, devices: list) -> None:
     """aha_nufft_plan on a device other than CUDA device 0 (see the module
     docstring). Leaves devices[0] current."""
@@ -685,6 +768,7 @@ def main() -> int:
     if args.single_only or len(devices) < 2:
         print("multi-GPU checks skipped (fewer than 2 GPUs or --single-only)")
     else:
+        array_device(rep, rng, devices)
         multi_gpu(rep, rng, devices, args.quick)
         nufft_plan_device(rep, rng, devices)
     print(f"{rep.count - rep.failed}/{rep.count} checks passed")
