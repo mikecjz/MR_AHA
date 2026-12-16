@@ -72,7 +72,19 @@ function check_op_matlab(varargin)
 %     nufft        G GPUs against the single-GPU NUFFT operator (<= 1e-6).
 %     device change after gpuDevice(k) with another k, apply raises
 %                  ':deviceChanged'; back on the primary, ':deviceReset'.
+%     cufinufft    (needs cufinufft's MATLAB interface) on a gpuDevice
+%                  other than CUDA device 0, AHA_NUFFT_PLAN allocates only
+%                  on that GPU (nvidia-smi), AHA_CUFINUFFT matches the
+%                  library's NUFFT operator (<= 1e-5), and the plan raises
+%                  'MR_AHA:nufft:deviceChanged' / ':deviceReset' like
+%                  MR_AHA does.
 %     leaks        as above, on every GPU of the largest set.
+%     array device CALC_MASK, CALC_TOEP and AHA_TOEPLITZ refuse a
+%                  config.gpu_device_id other than the current gpuDevice
+%                  (':wrongDevice', current GPU unchanged) and accept the
+%                  current one; after gpuDevice(k) selects another GPU,
+%                  they and MR_AHA.CREATE_OP refuse the old gpuArrays
+%                  (':deviceChanged').
 %
 %   NAME-VALUE PAIRS
 %     'multi'          'auto' (default: run the multi-GPU checks when more
@@ -84,8 +96,8 @@ function check_op_matlab(varargin)
 %     'device_sets'    cell array of gpuDevice index lists (1-based) for the
 %                      multi-GPU checks. Default: {[primary, one other GPU],
 %                      all GPUs}.
-%     'device_change'  run the gpuDevice(k) check (multi-GPU only, selects a
-%                      second GPU), default true.
+%     'device_change'  run the gpuDevice(k) and array device checks
+%                      (multi-GPU only, select a second GPU), default true.
 %     'tol'            relative tolerance of the operator checks, default
 %                      1e-6.
 %
@@ -832,8 +844,131 @@ function nfail = check_multi(opt, n_gpu)
         nfail = nfail + report('back on the primary: apply errors (deviceReset)', ...
             strcmp(id2, 'MR_AHA:mr_aha:deviceReset'), id2);
     end
+    % ---- Arrays and configurations of another GPU ------------------------
+    if opt.device_change && n_gpu > 1
+        nfail = nfail + array_device_check(opt.primary, n_gpu);
+    end
+    % ---- cufinufft reference on a GPU other than CUDA device 0 -----------
+    if n_gpu > 1 && exist('cufinufft_plan', 'file') == 2
+        nfail = nfail + nufft_plan_device_check(opt.primary, n_gpu);
+    end
     % (onCleanup in CHECK_OP_MATLAB restores the original values at exit.)
     setenv('MR_AHA_MGPU_MIN_WORK', '');
+end
+
+function nfail = array_device_check(primary, n_gpu)
+%ARRAY_DEVICE_CHECK  The stateless functions refuse a config.gpu_device_id
+%   other than the current gpuDevice (':wrongDevice'), and every entry point
+%   refuses gpuArrays of a GPU that is no longer selected
+%   (':deviceChanged'), instead of passing them to the library. Leaves the
+%   primary selected.
+    nfail = 0;
+    gpuDevice(primary);
+    g = make_problem('2D', [32 32], 3, 2);
+    K = calc_toep(g.phi2, g.traj, g.cfg);
+    ref = AhA_Toeplitz(g.x, g.SEs, K, g.cfg);
+    other = setdiff(1:n_gpu, primary);
+    other = other(1);
+    % config.gpu_device_id of another GPU: refused, current GPU unchanged.
+    c = g.cfg;
+    c.gpu_device_id = other - 1;
+    ids = {error_id(@() calc_mask(g.traj, c)), ...
+           error_id(@() calc_toep(g.phi2, g.traj, c)), ...
+           error_id(@() AhA_Toeplitz(g.x, g.SEs, K, c))};
+    want = {'MR_AHA:calc_mask:wrongDevice', 'MR_AHA:calc_toep:wrongDevice', ...
+            'MR_AHA:AhA_Toeplitz:wrongDevice'};
+    for i = 1:3
+        nfail = nfail + report(sprintf('config.gpu_device_id = %d (not current): %s', ...
+                                       other - 1, want{i}), strcmp(ids{i}, want{i}), ids{i});
+    end
+    nfail = nfail + report('current gpuDevice unchanged', current_index() == primary, ...
+                           sprintf('(%d)', current_index()));
+    % config.gpu_device_id of the current GPU: same results as -1.
+    c.gpu_device_id = primary - 1;
+    e = max(rel(calc_toep(g.phi2, g.traj, c), K), ...
+            rel(AhA_Toeplitz(g.x, g.SEs, K, c), ref));
+    nfail = nfail + report('config.gpu_device_id = current GPU works', e <= 1e-6, ...
+                           sprintf('%.2e', e));
+    % gpuArrays of the primary after selecting another GPU: refused with an
+    % MR_AHA id (MATLAB's own error would be parallel:gpu:array:InvalidData).
+    % The arguments are passed directly: an anonymous function would copy
+    % the stale gpuArrays it captures, which MATLAB warns about.
+    gpuDevice(other);
+    ids = {call_id(@calc_mask, g.traj, g.cfg), ...
+           call_id(@calc_toep, g.phi2, g.traj, g.cfg), ...
+           call_id(@AhA_Toeplitz, g.x, g.SEs, K, g.cfg), ...
+           call_id(@mr_aha.create_op, g.SEs, g.phi2, g.traj, g.cfg)};
+    want = {'MR_AHA:calc_mask:deviceChanged', 'MR_AHA:calc_toep:deviceChanged', ...
+            'MR_AHA:AhA_Toeplitz:deviceChanged', 'MR_AHA:mr_aha:deviceChanged'};
+    for i = 1:4
+        nfail = nfail + report(sprintf('gpuArrays of a deselected GPU: %s', want{i}), ...
+                               strcmp(ids{i}, want{i}), ids{i});
+    end
+    gpuDevice(primary);
+end
+
+function nfail = nufft_plan_device_check(primary, n_gpu)
+%NUFFT_PLAN_DEVICE_CHECK  AHA_NUFFT_PLAN on a gpuDevice other than CUDA
+%   device 0 (cufinufft's own default) must run there and only there.
+%   Leaves the primary selected.
+    nfail = 0;
+    % gpuDevice(1) is CUDA device 0: use the primary unless it is that one.
+    k = primary;
+    if k == 1, k = 2; end
+    gpuDevice(k);
+    g = make_problem('2D', [64 64], 4, 4);
+    % Find nvidia-smi's key of the selected GPU empirically (its numbering
+    % need not match gpuDevice's): the GPU whose memory grows when a 256 MiB
+    % gpuArray is allocated.
+    m0 = process_gpu_memory();
+    if isempty(m0)
+        fprintf('cufinufft device check: nvidia-smi unavailable, allocation check SKIPPED\n');
+    end
+    probe = zeros(64, 1024, 1024, 'single', 'gpuArray'); wait(gpuDevice);
+    m1 = process_gpu_memory();
+    clear probe
+    % Planning allocates and sorts on cufinufft's device; nothing may grow
+    % anywhere else.
+    plan = aha_nufft_plan(g.traj, g.cfg); wait(gpuDevice);
+    m2 = process_gpu_memory();
+    if ~isempty(m0)
+        here = grown(m0, m1);
+        elsewhere = setdiff(grown(m1, m2), here);
+        nfail = nfail + report(sprintf('aha_nufft_plan on gpuDevice(%d) allocates only there', k), ...
+            isscalar(here) && isempty(elsewhere), ...
+            sprintf('(selected GPU = nvidia-smi %s, grew elsewhere: [%s])', ...
+                    strjoin(here, ' '), strjoin(elsewhere, ' ')));
+    end
+    nfail = nfail + report('plan.device is the current gpuDevice', plan.device == k, ...
+                           sprintf('(%d)', plan.device));
+    % Same result as the library's NUFFT operator on this GPU.
+    y = AhA_cufinufft(g.x, g.SEs, g.phi2, g.traj, g.cfg, plan);
+    op = mr_aha.create_op(g.SEs, g.phi2, g.traj, g.cfg, 'method', 'nufft');
+    e = rel(y, op * g.x);
+    delete(op);
+    nfail = nfail + report(sprintf('AhA_cufinufft on gpuDevice(%d) vs create_op nufft', k), ...
+                           e <= 1e-5, sprintf('%.2e', e));
+    % Another device selected: refuse. Back on k (which reset it): refuse.
+    xh = gather(g.x); sh = gather(g.SEs); ph = gather(g.phi2);
+    other = setdiff(1:n_gpu, k);
+    gpuDevice(other(1));
+    id1 = error_id(@() plan.apply(xh, sh, ph));
+    gpuDevice(k);
+    id2 = error_id(@() plan.apply(xh, sh, ph));
+    delete(plan);
+    nfail = nfail + report('aha_nufft_plan after gpuDevice(other) (deviceChanged)', ...
+        strcmp(id1, 'MR_AHA:nufft:deviceChanged'), id1);
+    nfail = nfail + report('aha_nufft_plan back on its device (deviceReset)', ...
+        strcmp(id2, 'MR_AHA:nufft:deviceReset'), id2);
+    gpuDevice(primary);
+end
+
+function keys = grown(a, b)
+%GROWN  nvidia-smi keys whose memory increased from map a to map b.
+    keys = {};
+    for key = b.keys()
+        if b(key{1}) > get_or0(a, key{1}), keys{end+1} = key{1}; end %#ok<AGROW>
+    end
 end
 
 % ----------------------------------------------------------------------
@@ -1011,6 +1146,17 @@ function id = error_id(f)
     id = '';
     try
         f();
+    catch err
+        id = err.identifier;
+        if isempty(id), id = '(no identifier)'; end
+    end
+end
+
+function id = call_id(f, varargin)
+%CALL_ID  Identifier of the error raised by f(varargin{:}), or '' when none.
+    id = '';
+    try
+        f(varargin{:});
     catch err
         id = err.identifier;
         if isempty(id), id = '(no identifier)'; end

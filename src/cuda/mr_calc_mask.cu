@@ -421,16 +421,18 @@ extern "C" int mr_calc_mask(const mr_config *cfg, const float *d_traj,
                             int64_t *num_masked_out)
 {
     /* Public entry point: reset the error state, validate, switch to the
-     * configured device (if any), run, and restore the caller's device on
-     * every path, including failure. */
+     * configured device (if any), check that the arrays live there, run,
+     * and restore the caller's device on every path, including failure. */
     mr_clear_error();
     MR_REQUIRE(num_masked_out != NULL, "mr_calc_mask: num_masked_out is NULL");
     *num_masked_out = 0;
     int rc = mr_mask_check_args("mr_calc_mask", cfg, d_traj, Ntrajs, Nkx);
     if (rc != MR_SUCCESS) return rc;
 
+    const mr_array_arg arrays[] = {{"d_traj", d_traj}, {"d_mask", d_mask}};
     int prev = -1;
     rc = mr_toep_push_device(cfg, &prev);
+    if (rc == MR_SUCCESS) rc = mr_check_arrays("mr_calc_mask", -1, arrays, 2);
     if (rc == MR_SUCCESS)
         rc = mr_calc_mask_impl(cfg, d_traj, Ntrajs, Nkx, d_mask, num_masked_out);
     if (prev >= 0) cudaSetDevice(prev);

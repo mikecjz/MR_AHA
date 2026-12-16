@@ -53,6 +53,8 @@ function mask = calc_mask(traj, config)
     % traj and config only; the mask depends on the sample positions, never
     % on phi2 or the coil maps.
     narginchk(2, 2);
+    % A gpuArray of a GPU that is no longer selected: MR_AHA:calc_mask:deviceChanged.
+    mr_check_gpu('calc_mask', 'traj', traj);
 
     % ---- Metal path ---------------------------------------------------------
     % No NUFFT is needed, so the MEX file does all the work on host

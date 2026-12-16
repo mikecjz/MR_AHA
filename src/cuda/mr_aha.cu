@@ -71,7 +71,9 @@
  * tiled, masked) is non-NULL.
  */
 struct mr_aha_plan_s {
-    mr_config     cfg;       /**< Copy of the caller's configuration.         */
+    mr_config     cfg;       /**< Copy of the caller's configuration, with
+                                  `gpu_device_id` resolved to the device the
+                                  plan was created on.                      */
     mr_dims       dims;      /**< Kernel geometry descriptor.                 */
     cudaStream_t  stream;    /**< Stream every operation is issued on.        */
     int           group;     /**< Coils per group (>= 1).                     */
@@ -377,6 +379,10 @@ static int mr_aha_plan_create_impl(const mr_config *cfg, mr_aha_plan *plan_out)
     /* Reject an inconsistent configuration before touching the GPU. */
     const int status = mr_config_validate(cfg);
     if (status != MR_SUCCESS) return status;
+    /* The plan is bound to the device it is created on, also when
+     * gpu_device_id is -1, so record that device's ordinal. */
+    int dev = 0;
+    MR_CUDA_CHECK(cudaGetDevice(&dev));
 
     /* Host-side plan struct; calloc zeroes every handle / pointer, which
      * the release path depends on. */
@@ -387,6 +393,7 @@ static int mr_aha_plan_create_impl(const mr_config *cfg, mr_aha_plan *plan_out)
      * every operation is issued on (NULL = legacy default stream) and the
      * by-value geometry descriptor passed to every kernel. */
     p->cfg    = *cfg;
+    p->cfg.gpu_device_id = dev;
     p->stream = (cudaStream_t)cfg->stream;
     mr_dims_from_config(cfg, &p->dims);
 
@@ -789,6 +796,20 @@ static int mr_aha_execute_impl(mr_aha_plan plan, const mr_complex *d_x,
     return MR_SUCCESS;
 }
 
+/* Documented in mr_internal.cuh. */
+int mr_aha_plan_run(mr_aha_plan plan, const mr_complex *d_x,
+                    const mr_complex *d_SEs, const mr_complex *d_phi2_toep,
+                    const int64_t *d_mask, mr_complex *d_AhAx)
+{
+    /* Launch on the plan's device and restore the caller's afterwards. */
+    int prev = -1;
+    int rc = mr_push_device(&plan->cfg, &prev);
+    if (rc == MR_SUCCESS)
+        rc = mr_aha_execute_impl(plan, d_x, d_SEs, d_phi2_toep, d_mask, d_AhAx);
+    mr_pop_device(prev);
+    return rc;
+}
+
 extern "C" int mr_aha_plan_execute(mr_aha_plan plan, const mr_complex *d_x,
                                    const mr_complex *d_SEs,
                                    const mr_complex *d_phi2_toep,
@@ -807,13 +828,14 @@ extern "C" int mr_aha_plan_execute(mr_aha_plan plan, const mr_complex *d_x,
         MR_REQUIRE(d_mask != NULL,
                    "mr_aha_plan_execute: d_mask is required when is_masked is set");
 
-    /* Launch on the plan's device and restore the caller's afterwards. */
-    int prev = -1;
-    int rc = mr_push_device(&plan->cfg, &prev);
-    if (rc == MR_SUCCESS)
-        rc = mr_aha_execute_impl(plan, d_x, d_SEs, d_phi2_toep, d_mask, d_AhAx);
-    mr_pop_device(prev);
-    return rc;
+    /* Every array must live on the plan's device. */
+    const mr_array_arg arrays[] = {{"d_x", d_x}, {"d_SEs", d_SEs},
+                                   {"d_phi2_toep", d_phi2_toep},
+                                   {"d_mask", d_mask}, {"d_AhAx", d_AhAx}};
+    const int rc = mr_check_arrays("mr_aha_plan_execute", plan->cfg.gpu_device_id,
+                                   arrays, 5);
+    if (rc != MR_SUCCESS) return rc;
+    return mr_aha_plan_run(plan, d_x, d_SEs, d_phi2_toep, d_mask, d_AhAx);
 }
 
 extern "C" int mr_aha_toeplitz(const mr_config *cfg, const mr_complex *d_x,
@@ -824,11 +846,16 @@ extern "C" int mr_aha_toeplitz(const mr_config *cfg, const mr_complex *d_x,
     /* Create, execute once, destroy. The plan is destroyed even when the
      * execution failed; destruction frees with cudaFree, which waits for the
      * enqueued work, so the plan's buffers outlive their last use. The
-     * execution's status takes precedence over the destruction's. */
+     * execution's status and message take precedence over the destruction's
+     * (mr_aha_plan_destroy clears the message on entry). */
     mr_aha_plan plan = NULL;
     int rc = mr_aha_plan_create(cfg, &plan);
     if (rc != MR_SUCCESS) return rc;
     rc = mr_aha_plan_execute(plan, d_x, d_SEs, d_phi2_toep, d_mask, d_AhAx);
-    const int rc_destroy = mr_aha_plan_destroy(plan);
-    return (rc != MR_SUCCESS) ? rc : rc_destroy;
+    if (rc == MR_SUCCESS) return mr_aha_plan_destroy(plan);
+    char msg[1024];
+    snprintf(msg, sizeof(msg), "%s", mr_last_error());
+    mr_aha_plan_destroy(plan);
+    mr_set_error("%s", msg);
+    return rc;
 }

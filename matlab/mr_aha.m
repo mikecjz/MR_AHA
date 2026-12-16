@@ -490,6 +490,10 @@ classdef mr_aha < handle
                 error('MR_AHA:mr_aha:phi2Toep', ...
                       '_phi2_toep is only used with method ''toeplitz''.');
             end
+            % gpuArrays of a GPU that is no longer selected:
+            % MR_AHA:mr_aha:deviceChanged, as for an operator.
+            mr_check_gpu('mr_aha', 'SEs', SEs, 'phi2', phi2, 'traj', traj, ...
+                         'mask', opt.mask, '_phi2_toep', phi2_toep);
 
             % Create the empty object, record the choices, then attach the
             % backend resource.

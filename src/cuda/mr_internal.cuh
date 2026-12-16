@@ -207,6 +207,35 @@ __host__ __device__ __forceinline__ int mr_tri_offset(int i, int j, int L,
  */
 int mr_toep_push_device(const mr_config *cfg, int *prev);
 
+/** @brief One array argument of a public entry point, for
+ *         ::mr_check_arrays: its parameter name and the caller's pointer. */
+struct mr_array_arg {
+    const char *name; /**< Parameter name, used in the diagnostic.     */
+    const void *ptr;  /**< The caller's pointer; NULL is skipped.       */
+};
+
+/**
+ * @brief Check that the caller's arrays live on the device a call runs on.
+ *
+ * Asks the driver where each pointer lives (`cudaPointerGetAttributes`, a
+ * host-side query that does not synchronize). Memory of device @p dev passes;
+ * memory of another device fails, because a kernel launched on @p dev would
+ * read it with an illegal address and abort the process. Managed memory and
+ * page-locked host memory pass (every device can address them), and so does
+ * pageable host memory on a device with pageable-memory access (HMM / ATS);
+ * other host memory fails. NULL entries are skipped: the callers check the
+ * required arguments for NULL first.
+ *
+ * @param[in] fn   Public entry point, used in the diagnostic.
+ * @param[in] dev  CUDA ordinal the call runs on, or -1 for the current device.
+ * @param[in] args The array arguments.
+ * @param[in] n    Number of entries of @p args.
+ * @return ::MR_SUCCESS, ::MR_ERR_INVALID_ARG naming the first array that is
+ *         elsewhere and both devices, or ::MR_ERR_CUDA if the current device
+ *         cannot be queried.
+ */
+int mr_check_arrays(const char *fn, int dev, const mr_array_arg *args, int n);
+
 /**
  * @brief Body of ::mr_calc_toep without argument checking or device switching.
  *
@@ -462,6 +491,15 @@ int mr_toep_dist_resolve(int requested, int *mode_out);
  * @return The group size (>= 1).
  */
 int mr_aha_plan_group(mr_aha_plan plan);
+
+/**
+ * @brief ::mr_aha_plan_execute without the argument and array-location
+ *        checks, for the operator object, whose arrays are on the plan's
+ *        device by construction.
+ */
+int mr_aha_plan_run(mr_aha_plan plan, const mr_complex *d_x,
+                    const mr_complex *d_SEs, const mr_complex *d_phi2_toep,
+                    const int64_t *d_mask, mr_complex *d_AhAx);
 
 /**
  * @brief Free only the host structure of a single-GPU plan whose device

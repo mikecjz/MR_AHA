@@ -652,10 +652,10 @@ static int mr_op_probe_coils(mr_op p, int ncoil, const mr_complex *d_SEs,
         c1.stream = (void *)st;
         rc = mr_aha_plan_create(&c1, &tp);
         if (rc == MR_SUCCESS)
-            rc = mr_aha_plan_execute(tp, x, d_SEs, d_toep, d_mask, y);
+            rc = mr_aha_plan_run(tp, x, d_SEs, d_toep, d_mask, y);
         if (rc == MR_SUCCESS) ce = cudaEventRecord(e0, st);
         if (rc == MR_SUCCESS && ce == cudaSuccess)
-            rc = mr_aha_plan_execute(tp, x, d_SEs, d_toep, d_mask, y);
+            rc = mr_aha_plan_run(tp, x, d_SEs, d_toep, d_mask, y);
         if (rc == MR_SUCCESS && ce == cudaSuccess) ce = cudaEventRecord(e1, st);
         if (rc == MR_SUCCESS && ce == cudaSuccess) ce = cudaEventSynchronize(e1);
         if (rc == MR_SUCCESS && ce == cudaSuccess) ce = cudaEventElapsedTime(&t, e0, e1);
@@ -1056,6 +1056,12 @@ static int mr_op_create_impl(const mr_config *cfg, const mr_op_inputs *in,
     rc = mr_op_candidates("mr_op_create", cfg, o->devices, o->n_devices, cand, &G,
                           &primary);
     if (rc != MR_SUCCESS) return rc;
+    /* Every input lives on the primary device. */
+    const mr_array_arg arrays[] = {{"in->d_SEs", in->d_SEs}, {"in->d_phi2", in->d_phi2},
+                                   {"in->d_traj", in->d_traj}, {"in->d_mask", in->d_mask},
+                                   {"in->d_phi2_toep", in->d_phi2_toep}};
+    rc = mr_check_arrays("mr_op_create", primary, arrays, 5);
+    if (rc != MR_SUCCESS) return rc;
 
     /* Number of devices for whole-coil assignment (see mr_op_pick_count);
      * tiny problems stay on the primary device. The work of one coil is
@@ -1347,7 +1353,7 @@ extern "C" int mr_op_kernel(mr_op op, int k, const mr_complex **d_phi2_toep)
  */
 static int mr_op_engine_execute(mr_op_dev *d, const mr_complex *x, mr_complex *out)
 {
-    if (d->plan) return mr_aha_plan_execute(d->plan, x, d->d_SEs, d->d_toep, d->d_mask, out);
+    if (d->plan) return mr_aha_plan_run(d->plan, x, d->d_SEs, d->d_toep, d->d_mask, out);
     return mr_nufft_eng_execute(d->nu, x, d->d_SEs, out);
 }
 
@@ -1573,6 +1579,9 @@ extern "C" int mr_op_execute(mr_op op, const mr_complex *d_x, mr_complex *d_AhAx
     MR_REQUIRE(d_x != NULL, "mr_op_execute: d_x is NULL");
     MR_REQUIRE(d_AhAx != NULL, "mr_op_execute: d_AhAx is NULL");
     MR_REQUIRE(d_AhAx != d_x, "mr_op_execute: d_AhAx must not alias d_x");
+    const mr_array_arg arrays[] = {{"d_x", d_x}, {"d_AhAx", d_AhAx}};
+    const int rc_arrays = mr_check_arrays("mr_op_execute", op->primary, arrays, 2);
+    if (rc_arrays != MR_SUCCESS) return rc_arrays;
 
     /* Run the body and restore the caller's device. On the direct path all
      * work was on the caller's stream, so a failure needs no extra care. */

@@ -77,11 +77,12 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(MR_AHA_BUILD_MATLAB "Build the MATLAB MEX interface"        OFF)
 option(MR_AHA_BUILD_PYTHON "Build the shared library used by Python" ON)
 option(MR_AHA_BUILD_EXAMPLES "Build the standalone C++ examples"   OFF)
+option(MR_AHA_BUILD_TESTS "Build the C tests (CUDA backend; run with ctest)" OFF)
 option(MR_AHA_BUILD_CUFINUFFT_MATLAB
        "Also build finufft's cufinufft MATLAB MEX (needed by AhA_cufinufft.m)" OFF)
 
 if(MR_AHA_BACKEND STREQUAL "METAL")
-    foreach(MR_OPT MR_AHA_BUILD_EXAMPLES MR_AHA_BUILD_CUFINUFFT_MATLAB)
+    foreach(MR_OPT MR_AHA_BUILD_EXAMPLES MR_AHA_BUILD_TESTS MR_AHA_BUILD_CUFINUFFT_MATLAB)
         if(${MR_OPT})
             message(FATAL_ERROR "${MR_OPT} is not available for the Metal "
                     "backend yet (CUDA only).")
@@ -414,6 +415,20 @@ endif()
 if(MR_AHA_BUILD_EXAMPLES)
     add_executable(mr_example_aha examples/example_aha.cu)
     target_link_libraries(mr_example_aha PRIVATE mr_aha)
+endif()
+
+# ----------------------------------------------------------------------------
+# C tests (CUDA backend): `ctest` in the build directory
+# ----------------------------------------------------------------------------
+
+if(MR_AHA_BUILD_TESTS)
+    enable_testing()
+    # Array-location checks; needs two visible GPUs and exits with 77
+    # (reported as skipped) otherwise.
+    add_executable(mr_check_device tests/check_device.cu)
+    target_link_libraries(mr_check_device PRIVATE mr_aha)
+    add_test(NAME check_device COMMAND mr_check_device)
+    set_tests_properties(check_device PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # ----------------------------------------------------------------------------

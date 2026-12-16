@@ -47,6 +47,9 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
      * (device, stream, verbose) matter to mr_calc_mask. */
     mr_config cfg;
     mr_mex_parse_config(prhs[1], &cfg, MR_ID);
+    /* gpuArrays live on MATLAB's current GPU; another configured device
+     * is refused (MR_ID ":wrongDevice"). */
+    mr_mex_check_config_device(&cfg, MR_ID);
     /* The mask is what is being computed, so masking is irrelevant here. */
     cfg.is_masked  = 0;
     cfg.num_masked = 0;

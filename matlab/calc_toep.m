@@ -87,6 +87,8 @@ function [phi2_toep, mask] = calc_toep(phi2, traj, config, varargin)
     if ~isempty(varargin)
         mask = varargin{1};
     end
+    % gpuArrays of a GPU that is no longer selected: MR_AHA:calc_toep:deviceChanged.
+    mr_check_gpu('calc_toep', 'phi2', phi2, 'traj', traj, 'mask', mask);
 
     % ---- Backend dispatch -------------------------------------------------
     % The Metal build has no cufinufft: its type-1 NUFFT runs in Python
