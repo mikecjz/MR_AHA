@@ -792,6 +792,7 @@ class AhAOp:
                   method: str = "toeplitz", devices=None,
                   toep_dist: str = "auto", share_primary: bool = True,
                   nufft_opts: Optional[dict] = None,
+                  nufft: Optional[str] = None,
                   _phi2_toep=None) -> "AhAOp":
         """Create the :math:`A^H A` operator (``mr_op_create``).
 
@@ -841,6 +842,20 @@ class AhAOp:
                 and cufinufft's ``gpu_method`` for both transforms, 1 or 2;
                 0, the default, uses method 1 for the type-1 transform and
                 cufinufft's choice for the type-2 one).
+            nufft: ``method='toeplitz'`` only: where the type-1 NUFFT of
+                the kernel runs, as in :func:`calc_toep`. ``None`` (default)
+                is the backend's own engine: cufinufft inside the library on
+                CUDA, ``'mlx'`` on Metal. Any other engine on CUDA (e.g.
+                ``'finufft'``, CPU FINUFFT in double precision) computes the
+                kernel here with the two-stage :func:`calc_toep` on the
+                primary device and hands it to the operator; the Toeplitz
+                applications are unchanged. Creation is slower. In repeated
+                runs on one machine with fixed thread settings the CPU FINUFFT
+                kernel was bit-identical, where the cufinufft kernel differed
+                slightly from run to run; this has not been checked across
+                machines or thread counts. :attr:`info` then reports
+                ``toep_source = 'broadcast'`` and the time measured here as
+                ``toep_ms``.
             _phi2_toep: Private: a finished kernel to use instead of
                 computing one (tests, benchmarks, and the Metal backend
                 internally). ``phi2`` and ``traj`` may then be ``None``.
@@ -852,7 +867,8 @@ class AhAOp:
             ValueError: On inconsistent arguments (sizes, method, devices,
                 masked NUFFT).
             MRError: If the library reports a failure.
-            ImportError: On Metal, if MLX / mlx-nufft is missing.
+            ImportError: On Metal, if MLX / mlx-nufft is missing; with an
+                external ``nufft`` engine, if its package is missing.
         """
         # --- Bypass __init__ (which forbids direct construction) and set the
         #     attributes close()/__del__ rely on first, so that a failure
@@ -900,6 +916,14 @@ class AhAOp:
                 raise ValueError("_phi2_toep is only used with method='toeplitz'")
             _check_size(_phi2_toep, int(lib.mr_phi2_toep_size(ctypes.byref(cfg))),
                         "_phi2_toep")
+        # --- Kernel NUFFT engine: only meaningful when the operator
+        #     computes a Toeplitz kernel itself. ---
+        if nufft is not None:
+            if is_nufft:
+                raise ValueError("nufft selects the NUFFT engine of the Toeplitz "
+                                 "kernel and is only used with method='toeplitz'")
+            if _phi2_toep is not None:
+                raise ValueError("nufft is not used with a supplied kernel")
         # --- Devices: converted for mr_op_options. `devs` is a local that
         #     stays referenced until mr_op_create has returned below. ---
         devs, ndev = _devices_arg(devices)
@@ -910,8 +934,22 @@ class AhAOp:
         # --- Backend dispatch: Metal has its own single-GPU creation path. ---
         if backend() != "cuda":
             self._create_metal(cfg, SEs, phi2, traj, mask, devices, ndev,
-                               nufft_opts, _phi2_toep, share_primary)
+                               nufft_opts, _phi2_toep, share_primary, nufft)
             return self
+
+        # --- CUDA with an external kernel NUFFT: compute the kernel with the
+        #     two-stage calc_toep (the engine in Python, then
+        #     mr_calc_toep_from_psf) and continue exactly as for a supplied
+        #     kernel, so the Gram blocks and the trajectory are no longer
+        #     needed by mr_op_create. The library cannot time this part, so
+        #     it is timed here, as on Metal (see info). ---
+        own_kernel = None
+        if nufft not in (None, "library"):
+            import time  # noqa: PLC0415
+            t0 = time.perf_counter()
+            own_kernel = _phi2_toep = calc_toep(cfg, phi2, traj, mask, nufft=nufft)
+            self._toep_ms = (time.perf_counter() - t0) * 1e3
+            phi2, traj, Ntrajs, Nkx = None, None, 0, 0
 
         # --- CUDA: options struct, starting from the library defaults so
         #     that fields added to the struct later keep their defaults. ---
@@ -947,10 +985,13 @@ class AhAOp:
         check(lib.mr_op_create(ctypes.byref(cfg), ctypes.byref(inp),
                                ctypes.byref(opt), ctypes.byref(self._handle)),
               "mr_op_create")
+        # Without share_primary the library has copied the kernel computed
+        # above; release this one now instead of at garbage collection.
+        del own_kernel
         return self
 
     def _create_metal(self, cfg, SEs, phi2, traj, mask, devices, ndev,
-                      nufft_opts, phi2_toep, share_primary):
+                      nufft_opts, phi2_toep, share_primary, nufft=None):
         """Metal backend: one GPU; the kernel or the NUFFT run through MLX.
 
         Toeplitz: the kernel is computed by :func:`calc_toep` (mlx-nufft +
@@ -969,6 +1010,8 @@ class AhAOp:
             nufft_opts: Unused on Metal (mlx-nufft has fixed options).
             phi2_toep: Optional finished kernel.
             share_primary: Whether the library may use the arrays in place.
+            nufft: NUFFT engine of the kernel for :func:`calc_toep`, or
+                ``None`` for the backend default.
 
         Raises:
             ValueError: If ``devices`` asks for anything but the single GPU.
@@ -1005,7 +1048,7 @@ class AhAOp:
             # The library cannot time this part on Metal: time it here.
             import time  # noqa: PLC0415
             t0 = time.perf_counter()
-            phi2_toep = calc_toep(cfg, phi2, traj, mask)
+            phi2_toep = calc_toep(cfg, phi2, traj, mask, nufft=nufft)
             self._toep_ms = (time.perf_counter() - t0) * 1e3
         # --- Hand the finished kernel to the library's single-device
         #     operator (Metal mr_op_create accepts only a supplied kernel).
@@ -1116,10 +1159,11 @@ class AhAOp:
         # --- Metal NUFFT: return a copy of the synthesized dict. ---
         if self._impl is not None:
             return dict(self._info)
-        # --- Metal Toeplitz with a Python-computed kernel: the library saw a
-        #     supplied kernel, so its kernel fields are overridden below with
-        #     the Python timing and reported as computed by the one GPU. On
-        #     CUDA _toep_ms is never set and metal_ms is 0. ---
+        # --- Toeplitz with a Python-computed kernel (Metal, or an external
+        #     `nufft` engine on CUDA): the library saw a supplied kernel, so
+        #     its kernel fields are overridden below with the Python timing
+        #     and reported as computed by the primary device. Otherwise
+        #     _toep_ms is never set and metal_ms is 0. ---
         metal_ms = getattr(self, "_toep_ms", 0.0)
         # --- Query the C struct and convert it to plain Python types, keeping
         #     only the first n_devices entries of the per-device arrays. ---
