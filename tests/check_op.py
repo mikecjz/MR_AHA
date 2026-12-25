@@ -14,6 +14,12 @@ number of GPUs, a rank above the specialized block-diagonal kernels' limit):
 * Toeplitz with its own kernel: ``op.kernel(0)`` matches
   :func:`mr_aha.calc_toep` and ``op(x)`` matches :func:`mr_aha.aha_toeplitz`
   to cufinufft's run-to-run noise.
+* Toeplitz with the kernel from an external NUFFT engine
+  (``nufft='finufft'``, CPU FINUFFT; skipped when the ``finufft`` package is
+  not installed): the operator holds exactly the kernel of
+  ``calc_toep(nufft='finufft')`` and ``op(x)`` is **bit-identical** to
+  :func:`mr_aha.aha_toeplitz` with it; the result agrees with the cufinufft
+  kernel's to ``TOL_REF``.
 * NUFFT matches the reference :class:`mr_aha.aha_nufft_plan` (CuPy + the
   cufinufft Python package, no library code) to ``1e-5``: the same transforms,
   only the summation order differs. NUFFT and Toeplitz agree to the NUFFT
@@ -72,6 +78,14 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
 import mr_aha  # noqa: E402
+
+# CPU FINUFFT is an optional NUFFT engine of the Toeplitz kernel
+# (create_op(..., nufft='finufft')); its checks are skipped without it.
+try:
+    import finufft  # noqa: F401, E402
+    HAVE_FINUFFT = True
+except ImportError:
+    HAVE_FINUFFT = False
 
 # Test problems. They cover the three trajectory families and deliberately
 # awkward cases: odd image sizes (the centering remap must be exact for odd
@@ -291,6 +305,46 @@ def single_gpu(rep: Report, rng, quick: bool) -> None:
                 with mr_aha.create_op(cfgm, S, phi2, traj, mask) as op:
                     rep.close_to(op(x), refm, TOL_SAME, "masked toeplitz: own kernel")
 
+        # ---- Toeplitz kernel from an external NUFFT engine (nufft=) ----------
+        # With nufft='finufft' the operator computes its kernel with the
+        # two-stage calc_toep (CPU FINUFFT, then the library) and then runs
+        # as with a supplied kernel. CPU FINUFFT is expected to repeat bit
+        # for bit within one process at fixed thread settings, so the
+        # kernel must equal that of calc_toep(nufft='finufft') bit for bit
+        # and op(x) must equal aha_toeplitz with it, with the maps used in
+        # place or copied. The kernel is reported as computed by the primary
+        # device, with the time measured in Python. Against the cufinufft
+        # kernel the result agrees only to the single-precision NUFFT
+        # accuracy, hence TOL_REF.
+        if HAVE_FINUFFT:
+            cfg = make_cfg(kw)
+            Kc = mr_aha.calc_toep(cfg, phi2, traj, nufft="finufft")
+            refc = mr_aha.aha_toeplitz(cfg, x, S, Kc)
+            for share in (True, False):
+                with mr_aha.create_op(cfg, S, phi2, traj, nufft="finufft",
+                                      share_primary=share) as op:
+                    rep.ok(bool(cp.all(op.kernel(0) == Kc)),
+                           f"toeplitz nufft='finufft' share={share}: kernel(0) "
+                           f"bit-identical to calc_toep")
+                    rep.ok(bool(cp.all(op(x) == refc)),
+                           f"toeplitz nufft='finufft' share={share}: op(x) "
+                           f"bit-identical to aha_toeplitz")
+                    inf = op.info
+                    rep.ok(inf["toep_source"] == "broadcast" and inf["toep_ms"] > 0
+                           and inf["toep_devices"] == 1,
+                           f"nufft='finufft' info: {inf['toep_source']}")
+            rep.close_to(refc, mr_aha.aha_toeplitz(cfg, x, S,
+                                                   mr_aha.calc_toep(cfg, phi2, traj)),
+                         TOL_REF, "toeplitz nufft='finufft' vs cufinufft kernel")
+            if not quick and name in ("2d", "stack", "3d"):
+                # Masked: the engine's kernel is gathered at the mask.
+                cfgm = make_cfg(kw, is_masked=True)
+                mask = mr_aha.calc_mask(cfgm, traj)
+                Kcm = mr_aha.calc_toep(cfgm, phi2, traj, mask, nufft="finufft")
+                with mr_aha.create_op(cfgm, S, phi2, traj, mask, nufft="finufft") as op:
+                    rep.ok(bool(cp.all(op(x) == mr_aha.aha_toeplitz(cfgm, x, S, Kcm, mask))),
+                           "masked toeplitz nufft='finufft': bit-identical")
+
         # ---- NUFFT method ----------------------------------------------------
         # Reference: aha_nufft_plan, the independent CuPy + cufinufft Python
         # implementation (type-2 NUFFT, Gram multiplication, type-1 NUFFT),
@@ -349,6 +403,11 @@ def single_gpu(rep: Report, rng, quick: bool) -> None:
     rep.raises(ValueError, lambda: mr_aha.create_op(cfg, S, phi2, traj, method="nufft",
                                                     nufft_opts={"spread": 1}),
                "unknown nufft_opts", "nufft_opts")
+    rep.raises(ValueError, lambda: mr_aha.create_op(cfg, S, phi2, traj, method="nufft",
+                                                    nufft="finufft"),
+               "kernel engine with method nufft", "toeplitz")
+    rep.raises(ValueError, lambda: mr_aha.create_op(cfg, S, phi2, traj, nufft="fft"),
+               "unknown kernel engine", "engine")
     rep.raises(ValueError, lambda: mr_aha.create_op(cfg, S, phi2, traj, devices="some"),
                "devices string", "devices")
     rep.raises(mr_aha.MRError, lambda: mr_aha.create_op(cfg, S, phi2, traj, devices=[99]),
