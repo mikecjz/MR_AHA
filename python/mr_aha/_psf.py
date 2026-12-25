@@ -241,7 +241,24 @@ class _Type1:
         return out.reshape(cs.shape[0], *self.modes).astype(np.complex64)
 
 
-def _chunk(cfg: MRConfig, pad: int, ntri: int, xp) -> int:
+def _host_available() -> int:
+    """Host memory available to new allocations, in bytes.
+
+    ``MemAvailable`` of ``/proc/meminfo`` on Linux (free memory plus what the
+    kernel can reclaim from its caches); the physical RAM where that file
+    does not exist.
+    """
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+
+
+def _chunk(cfg: MRConfig, pad: int, ntri: int, xp, host_bytes: int = 0) -> int:
     """Triangular components per chunk.
 
     Each component costs about three upsampled volumes at a time (its
@@ -255,11 +272,21 @@ def _chunk(cfg: MRConfig, pad: int, ntri: int, xp) -> int:
     free device memory (``free / 2``), not a quarter; the Metal budget is
     ``mem_fraction`` of a quarter of the physical RAM.
 
+    A host NUFFT engine on the CUDA backend (``'finufft'``) also holds, per
+    component, its strengths and its point-spread function on the host
+    (``host_bytes``, which grows with the number of k-space samples and is
+    typically several times the three device volumes). The chunk then
+    counts the larger of the two costs against the same budget, so the host
+    arrays of a chunk stay within what the device was budgeted, and it never
+    exceeds ``mem_fraction`` of the available host memory.
+
     Args:
         cfg: Configuration (``mem_fraction`` is read; <= 0 means 0.5).
         pad: Upsampled grid size ``Mx*My*Mz`` (one component's volume).
         ntri: Total number of triangular components, ``(L^2+L)/2``.
         xp: :mod:`numpy` (Metal / host) or :mod:`cupy` (CUDA).
+        host_bytes: Host memory of one component with a host NUFFT engine
+            on the CUDA backend, else 0 (no host bound).
 
     Returns:
         Number of components per chunk, between 1 and ``ntri``.
@@ -275,9 +302,13 @@ def _chunk(cfg: MRConfig, pad: int, ntri: int, xp) -> int:
     else:
         free, _ = xp.cuda.runtime.memGetInfo()
         budget = frac * free / 2
-    # Three complex64 (8-byte) volumes per component; at least one component
-    # per chunk, never more than there are.
-    n = int(max(1, min(ntri, budget // (3 * pad * 8))))
+    # Three complex64 (8-byte) volumes per component, or the host arrays of
+    # a host engine when those are larger; at least one component per chunk,
+    # never more than there are.
+    n = int(max(1, min(ntri, budget // max(3 * pad * 8, host_bytes))))
+    # Host engine: also stay within the available host memory.
+    if host_bytes:
+        n = int(max(1, min(n, frac * _host_available() // host_bytes)))
     # VkFFT limit on Metal: one batch must hold fewer than 2^31 values.
     if xp is np:
         n = max(1, min(n, ((1 << 31) - 1) // pad))
@@ -333,7 +364,14 @@ def calc_toep_two_stage(cfg: MRConfig, phi2, traj, mask, out, engine: str,
     # --- One-time set-up: packing order, NUFFT engine, chunk size ----------
     pairs = tri_pairs(cfg.L, cfg.triangulation)
     nufft = _Type1(engine, traj_h, modes_rev, float(cfg.eps))
-    chunk = _chunk(cfg, pad, ntri, xp)
+    # CPU FINUFFT on the CUDA backend keeps, per component, the complex64
+    # strengths and their complex128 copy (8 + 16 bytes per k-space sample)
+    # and the complex128 point-spread function and its complex64 copy
+    # (16 + 8 bytes per grid point) on the host.
+    host_bytes = 0
+    if engine == "finufft" and xp is not np:
+        host_bytes = 24 * (nkz * int(traj_h.shape[1]) * int(traj_h.shape[2]) + pad)
+    chunk = _chunk(cfg, pad, ntri, xp, host_bytes)
 
     # --- Chunk loop over the triangular components -------------------------
     for t0 in range(0, ntri, chunk):
